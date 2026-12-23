@@ -1,0 +1,36 @@
+name: BRAF-RP External Keep-Alive Ping
+
+# Optional FREE external pinger using GitHub Actions.
+# Set repository variable BOT_PING_URL (e.g. https://your-host.example/ping)
+# in GitHub -> Settings -> Secrets and variables -> Actions -> Variables.
+# Note: GitHub scheduled workflows can run slightly delayed and do NOT replace
+# an always-on host for guaranteed zero-downtime Discord gateway connections.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping BRAF-RP /ping endpoint
+        env:
+          BOT_PING_URL: ${{ vars.BOT_PING_URL }}
+        run: |
+          if [ -z "$BOT_PING_URL" ]; then
+            echo "BOT_PING_URL variable not set; skipping."
+            exit 0
+          fi
+          case "$BOT_PING_URL" in
+            https://*) ;;
+            *)
+              echo "Error: BOT_PING_URL must start with https://"
+              exit 1
+              ;;
+          esac
+          curl -fsS --max-time 15 -A "BRAF-RP-GitHubKeepAlive/1.0" "$BOT_PING_URL"
+          echo ""
+          echo "Keep-alive ping succeeded."

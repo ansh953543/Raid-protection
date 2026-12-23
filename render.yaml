@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: braf-rp
+    runtime: docker
+    plan: starter
+    healthCheckPath: /ready
+    autoDeploy: false
+    disk:
+      name: braf-rp-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: DISCORD_CLIENT_ID
+        sync: false
+      - key: TEST_GUILD_ID
+        sync: false
+      - key: ALLOWED_GUILD_IDS
+        sync: false
+      - key: DRY_RUN
+        value: "false"
+      - key: SQLITE_DB_PATH
+        value: /app/data/braf-rp.sqlite
+      - key: UPTIME_WEBHOOK_URL
+        sync: false
+      - key: KEEP_ALIVE_URL
+        sync: false
+      - key: KEEP_ALIVE_INTERVAL_SEC
+        value: "240"

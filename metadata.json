@@ -1,0 +1,6 @@
+{
+  "name": "BRAF-RP Discord Raid Protection",
+  "description": "Strict TypeScript Discord raid protection bot for the British Royal Armed Forces (BRAF) community server with SQLite snapshots and crash-safe lockdown recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
