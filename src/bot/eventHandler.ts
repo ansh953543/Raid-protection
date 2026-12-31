@@ -200,18 +200,32 @@ export function registerDiscordEventHandlers(params: {
         retryAttempts: 4,
         retryDelayMs: 350,
       });
-      if (actor && actor.executorId !== guild.client.user?.id && !actor.executorIsBot) {
+      if (actor && actor.executorId !== guild.client.user?.id) {
         const targetUsername = member.user?.username ?? 'unknown';
         db.recordActionEvent({
           guildId: guild.id,
           actorId: actor.executorId,
           actorUsername: actor.executorUsername,
-          actorIsBot: false,
+          actorIsBot: actor.executorIsBot,
           actionType: 'member_kick',
           targetId: member.id,
           targetName: targetUsername,
           auditLogId: actor.auditLogId,
         });
+        if (actor.executorIsBot) {
+          await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+            guild,
+            actorId: actor.executorId,
+            actorUsername: actor.executorUsername,
+            actorIsBot: true,
+            actionType: 'member_kick',
+            targetId: member.id,
+            targetName: targetUsername,
+            auditLogId: actor.auditLogId,
+            isDestructive: true,
+          });
+          return;
+        }
         await memberRaidModule.evaluateHumanMassModerationAction({
           guild,
           actorId: actor.executorId,
@@ -249,18 +263,32 @@ export function registerDiscordEventHandlers(params: {
         retryAttempts: 4,
         retryDelayMs: 350,
       });
-      if (actor && actor.executorId !== guild.client.user?.id && !actor.executorIsBot) {
+      if (actor && actor.executorId !== guild.client.user?.id) {
         const targetUsername = ban.user.username ?? 'unknown';
         db.recordActionEvent({
           guildId: guild.id,
           actorId: actor.executorId,
           actorUsername: actor.executorUsername,
-          actorIsBot: false,
+          actorIsBot: actor.executorIsBot,
           actionType: 'member_ban',
           targetId: ban.user.id,
           targetName: targetUsername,
           auditLogId: actor.auditLogId,
         });
+        if (actor.executorIsBot) {
+          await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+            guild,
+            actorId: actor.executorId,
+            actorUsername: actor.executorUsername,
+            actorIsBot: true,
+            actionType: 'member_ban',
+            targetId: ban.user.id,
+            targetName: targetUsername,
+            auditLogId: actor.auditLogId,
+            isDestructive: true,
+          });
+          return;
+        }
         await memberRaidModule.evaluateHumanMassModerationAction({
           guild,
           actorId: actor.executorId,
