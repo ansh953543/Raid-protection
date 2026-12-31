@@ -517,24 +517,32 @@ export class RaidProtectionCommandHandler {
       return;
     }
 
-    const lines = exposures.slice(0, 20).map((ex) => {
+    const lines = exposures.map((ex) => {
       const targets = ex.exposedTargets
         .map((t) => `${sanitizeDiscordText(t.targetName, 30)} (${t.source})`)
         .join(', ');
-      return `• **#${sanitizeDiscordText(ex.channelName, 40)}** (${ex.channelId}) — ${targets}`;
+      return `• **#${sanitizeDiscordText(ex.channelName, 40)}** (${ex.channelId}) — ${targets}`.slice(0, 1000);
     });
 
-    if (exposures.length > 20) {
-      lines.push(`... and ${exposures.length - 20} more channel(s).`);
+    // Split across messages so every channel is listed.
+    const pages: string[] = [''];
+    for (const line of lines) {
+      if (pages[pages.length - 1]!.length + line.length + 1 > 3900) pages.push('');
+      pages[pages.length - 1] += `${line}\n`;
     }
 
-    const embed = new EmbedBuilder()
-      .setTitle(`Channels Allowing External Apps (${exposures.length})`)
-      .setColor(0xf59e0b)
-      .setDescription(lines.join('\n').slice(0, 3900))
-      .setFooter({ text: 'Disable Use External Apps on @everyone and member roles to prevent external app raids.' });
-
-    await interaction.editReply({ embeds: [embed] });
+    for (const [index, page] of pages.entries()) {
+      const embed = new EmbedBuilder()
+        .setTitle(`Channels Allowing External Apps (${exposures.length})`)
+        .setColor(0xf59e0b)
+        .setDescription(page)
+        .setFooter({ text: 'Disable Use External Apps on @everyone and member roles to prevent external app raids.' });
+      if (index === 0) {
+        await interaction.editReply({ embeds: [embed] });
+      } else {
+        await interaction.followUp({ embeds: [embed], flags: MessageFlags.Ephemeral });
+      }
+    }
   }
 
   private async handleLockdown(

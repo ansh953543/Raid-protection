@@ -73,11 +73,12 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - Result pages may be fetched from **any public HTTPS host** (no host allowlist for search results) under strict safety rules: HTTPS only, DNS resolved and blocked against private/loopback/link-local/metadata/reserved IPs **at connection time**, every redirect hop validated (max 5 hops, auth/API-key headers stripped across redirects), 3.5s timeout, 256 KB response cap, text content types only.
    - **No AI summarization** is used. All fetched content is treated as untrusted data; only simple signals are extracted (known bot directory matches, distinct mention source count, risk keywords such as `raid`, `nuke`, `malicious`, `scam`, `token grabber` near the bot name or ID) and sanitized before the owner DM.
    - Results are **advisory only** and never auto-trust a bot. If no provider is configured or every source fails, BRAF-RP still DMs the owner and applies full unverified-bot monitoring.
-   - For unverified/untrusted bots: monitors **both the bot and the member who added it** closely and reports to the owner by DM without auto-stripping or banning the adder unless the adder triggers destructive limits.
+   - For unverified/untrusted bots: monitors **both the bot and the member who added it** closely and reports to the owner by DM. Adding a bot alone never punishes the adder.
+   - **When any bot raids (including verified or trusted bots), the user who added it is BANNED** right after the bot. The server owner and users on the trusted-users list are never banned; the owner DM says so.
    - **Trusted and verified bots are STILL subject to the destructive-action limit.** Trust only reduces routine monitoring verbosity.
    - A lockdown stays active (across restarts too) until the owner runs `/raidprotection unlock`. A bot that raids during an active lockdown is still banned.
-   - On destructive activity (deletes, mass-creates, role permission escalation, server rename, abusive names like `"fucked by ..."`):
-     1. Remove the malicious bot.
+   - On destructive activity (deletes, mass-creates, role permission escalation, server rename, abusive names like `"fucked by ..."`, including the hyphenated form Discord gives text channels, `fucked-by-...`):
+     1. Remove the malicious bot and ban the user who added it.
      2. DM the owner immediately.
      3. Freeze pre-incident snapshot and record every channel's overwrites and every member's full role list in SQLite.
      4. Lock all channels (keeping recovery access **only for the server owner and BRAF-RP itself**).
@@ -94,8 +95,8 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - Records **entity tombstones** (`entity_tombstones`, retained for at least **24 hours**) on every channel delete/update, role delete/update, and server settings update so items deleted or renamed *before* the incident threshold triggers are still recovered.
    - On lockdown trigger, sets the incident window start to the earliest counted destructive action by the offender/bot and reconstructs the frozen pre-incident snapshot from tombstones across that window.
    - Per-channel and per-member checkpoints survive crashes/restarts and automatically resume on boot.
-   - `/raidprotection unlock` (owner-only) deletes incident-created channels/roles, reverts server/channel/role edits (including renamed channels, roles, and server name), recreates deleted roles and channels with original settings and overwrites, persists an `oldId -> newId` map (`entity_id_map`) to remap role overwrites, category `parentId`, and member roles, verifies every target, and DMs the owner a complete verification & failure report.
-   - **Honest platform limit**: Deleted messages and past channel message history **cannot** be restored through the Discord API (only channel structure, settings, roles, overwrites, and member role assignments can be recreated/restored).
+   - `/raidprotection unlock` (owner-only) deletes incident-created channels/roles, reverts server/channel/role edits (including renamed channels, roles, and server name), recreates deleted roles and channels with original settings, role positions and overwrites, restores channel topic, NSFW, slowmode and voice limits and the AFK, system, rules and updates channel settings, persists an `oldId -> newId` map (`entity_id_map`) to remap role overwrites, category `parentId`, and member roles, verifies every target, and DMs the owner a complete verification & failure report.
+   - **Honest platform limit**: Deleted messages and past channel message history **cannot** be restored through the Discord API (only channel structure, settings, roles, overwrites, and member role assignments can be recreated/restored). A changed server icon or banner is not restored.
 
 ---
 
@@ -120,6 +121,8 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - `GOOGLE_CSE_API_KEY` and `GOOGLE_CSE_ID` — Enables Google Programmable Search for whole-internet bot advisory lookups (both must be set).
    - `TOPGG_API_TOKEN` — Optional token for direct Top.gg API queries.
    - `SQLITE_DB_PATH` — SQLite file path (default `./data/braf-rp.sqlite`).
+   - `UPTIME_WEBHOOK_URL`, `KEEP_ALIVE_URL`, `KEEP_ALIVE_INTERVAL_SEC` — Optional uptime alerts and keep-alive self-ping (see `.env.example`).
+   - `ALLOWED_GUILD_IDS` — Optional comma-separated server IDs; the bot leaves any other server.
    - `PORT` — Health endpoint port (default `3000`; `/health` reports `dryRun` status without leaking secrets).
 3. **Register slash commands to your TEST server**:
    ```bash
@@ -217,12 +220,12 @@ BRAF-RP includes built-in resilience and zero-cost monitoring/deployment connect
 
 ### Scenario 3 — Malicious Bot Adding & Destroying
 - [ ] Have **Test Account A** invite your **unverified test bot** (with `ManageChannels` + `ManageRoles`, role positioned below BRAF-RP).
-  - **Expected**: Owner immediately receives an `ALERT: Unverified Bot Joined` DM containing Verified flag (`NO`), Snowflake age, adder (**Test Account A** `username (id)`), `Advisory Signals (No AI Summary)`, and internet lookup source lines. Test Account A is **NOT** auto-banned or stripped.
+  - **Expected**: Owner immediately receives an `ALERT: Unverified Bot Joined` DM containing Verified flag (`NO`), Snowflake age, adder (**Test Account A** `username (id)`), `Advisory Signals (No AI Summary)`, and internet lookup source lines. Test Account A is **NOT** banned or stripped yet.
 - [ ] Have **Test Account A** make one harmless channel/role edit while monitored.
   - **Expected**: Owner receives a `Monitored Bot Adder Activity` DM; Test Account A is still NOT auto-punished.
 - [ ] Now have the **unverified test bot** delete 3 disposable test channels (or create a channel named `"fucked by test"`).
-  - **Expected**: Malicious bot is **banned FIRST** -> Owner receives `LOCKDOWN ACTIVATED` DM -> channels locked -> ALL removable roles stripped from ALL members & bots (see Scenario 5).
-- [ ] *(Trusted/verified limit check)* After unlocking, add the test bot to `/raidprotection trust add` and repeat 3 destructive actions.
+  - **Expected**: Malicious bot is **banned FIRST** -> Test Account A (the adder) is **banned** -> Owner receives `LOCKDOWN ACTIVATED` DM -> channels locked -> ALL removable roles stripped from ALL members & bots (see Scenario 5).
+- [ ] *(Trusted/verified limit check)* Unban Test Account A. After unlocking, add the test bot to `/raidprotection trust add` and repeat 3 destructive actions.
   - **Expected**: BRAF-RP **still bans the bot and triggers lockdown** at the destructive limit.
 
 ### Scenario 4 — Member Deleting Channels & Roles
@@ -257,3 +260,31 @@ BRAF-RP includes built-in resilience and zero-cost monitoring/deployment connect
     4. Owner receives `Unlock & Exact Restore Complete` DM with verified counts (`restored / verified`), any unassignable/managed/booster roles skipped, and any failures (e.g., deleted channels/roles or departed members).
     5. `/raidprotection status` reports phase `IDLE`.
 
+---
+
+## 6. Maintenance Notes (read before changing the code)
+
+### Decisions the owner made
+- A bot that raids is banned, **and so is the user who added it**. This includes verified and trusted bots. Adding a bot alone punishes nobody.
+- The server owner and trusted users are never banned as adders. Add trusted admins with `/raidprotection trust add` before they add bots.
+- A raiding bot is banned even while a lockdown is already active.
+
+### Where things live
+| Behavior | File |
+| --- | --- |
+| Discord events and who-did-it lookup | `src/bot/eventHandler.ts` |
+| Bot join, bot destructive limit, adder ban | `src/modules/botMonitorModule.ts` |
+| Member raids and mass kick/ban | `src/modules/memberRaidModule.ts` |
+| App floods | `src/modules/externalAppModule.ts` |
+| Lockdown, unlock, restore | `src/services/lockdownService.ts` |
+| Abusive names, role hierarchy checks | `src/services/safetyChecks.ts` |
+| Slash commands | `src/commands/raidprotection.ts` |
+
+### Checking and shipping a change
+- Use **Node 22** (the Dockerfile version): `npm ci && npm run lint && npm run build && npm test`.
+- Merging into `main` deploys the `braf-rp` service on Railway. SQLite lives on the volume at `/app/data`.
+- After a test raid, the lockdown persists across restarts and deploys. Run `/raidprotection unlock` before the next test, and unban your test accounts.
+- Keep the BRAF-RP role at the top of the role list, or bans fail.
+
+### Known limitation
+- Kicks and bans performed by **bots** are not counted toward any limit. A bot that only mass-bans or mass-kicks members is not stopped. Counting them could catch legitimate moderation bots.
