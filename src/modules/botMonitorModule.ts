@@ -280,7 +280,9 @@ export class BotMonitorModule {
       | 'role_create'
       | 'role_delete'
       | 'role_update'
-      | 'guild_update';
+      | 'guild_update'
+      | 'member_kick'
+      | 'member_ban';
     targetId: string;
     targetName: string;
     auditLogId?: string | null;

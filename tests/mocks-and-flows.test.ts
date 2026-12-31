@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
 import {
   ApplicationIntegrationType,
   AuditLogEvent,
   ChannelType,
+  Events,
   OverwriteType,
   PermissionFlagsBits,
   type Client,
@@ -13,6 +15,7 @@ import {
   type Role,
   type User,
 } from 'discord.js';
+import { registerDiscordEventHandlers } from '../src/bot/eventHandler.js';
 import { RaidDatabase } from '../src/db/database.js';
 import { BotMonitorModule } from '../src/modules/botMonitorModule.js';
 import { ExternalAppModule } from '../src/modules/externalAppModule.js';
@@ -1125,6 +1128,43 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
       } finally {
         db.close();
       }
+    }
+  });
+
+  it('counts kicks and bans done by a bot and bans it', async () => {
+    const db = new RaidDatabase(':memory:');
+    const snapshotService = new SnapshotService(db);
+    try {
+      const harness = createFakeGuildHarness();
+      const bot = addMockMember(harness, { id: 'u_ban_bot', username: 'ban_bot', bot: true });
+      const client = Object.assign(new EventEmitter(), { user: harness.client.user });
+      (harness.guild as unknown as { client: unknown }).client = client;
+      harness.setAuditLogHandler((q) => {
+        const executor = { id: bot.id, username: 'ban_bot', bot: true, partial: false };
+        const targets = q.type === AuditLogEvent.MemberBanAdd ? ['v1', 'v2'] : q.type === AuditLogEvent.MemberKick ? ['v3'] : [];
+        return targets.map((id) => ({ id: `77700${id.slice(1)}`, target: { id }, executor, createdTimestamp: Date.now() }));
+      });
+      registerDiscordEventHandlers({
+        client: client as unknown as Client,
+        db,
+        snapshotService,
+        auditLogService: new AuditLogService(db),
+        lockdownService: new LockdownService(db, snapshotService, { dryRun: false }),
+      });
+      const emit = async (event: string, payload: unknown) => {
+        await Promise.all(client.listeners(event).map((listener) => listener(payload)));
+      };
+
+      await emit(Events.GuildBanAdd, { guild: harness.guild, user: { id: 'v1', username: 'v1' } });
+      await emit(Events.GuildBanAdd, { guild: harness.guild, user: { id: 'v2', username: 'v2' } });
+      assert.equal(harness.bans.length, 0);
+      await emit(Events.GuildMemberRemove, { guild: harness.guild, id: 'v3', user: { username: 'v3' } });
+
+      assert.equal(harness.bans[0]?.userId, bot.id);
+      assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
+    } finally {
+      snapshotService.cancelScheduledLiveRefresh('100000000000000001');
+      db.close();
     }
   });
 

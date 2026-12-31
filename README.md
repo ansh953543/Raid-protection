@@ -77,7 +77,7 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - **When any bot raids (including verified or trusted bots), the user who added it is BANNED** right after the bot. The server owner and users on the trusted-users list are never banned; the owner DM says so.
    - **Trusted and verified bots are STILL subject to the destructive-action limit.** Trust only reduces routine monitoring verbosity.
    - A lockdown stays active (across restarts too) until the owner runs `/raidprotection unlock`. A bot that raids during an active lockdown is still banned.
-   - On destructive activity (deletes, mass-creates, role permission escalation, server rename, abusive names like `"fucked by ..."`, including the hyphenated form Discord gives text channels, `fucked-by-...`):
+   - On destructive activity (deletes, kicks, bans, mass-creates, role permission escalation, server rename, abusive names like `"fucked by ..."`, including the hyphenated form Discord gives text channels, `fucked-by-...`):
      1. Remove the malicious bot and ban the user who added it.
      2. DM the owner immediately.
      3. Freeze pre-incident snapshot and record every channel's overwrites and every member's full role list in SQLite.
@@ -286,5 +286,7 @@ BRAF-RP includes built-in resilience and zero-cost monitoring/deployment connect
 - After a test raid, the lockdown persists across restarts and deploys. Run `/raidprotection unlock` before the next test, and unban your test accounts.
 - Keep the BRAF-RP role at the top of the role list, or bans fail.
 
-### Known limitation
-- Kicks and bans performed by **bots** are not counted toward any limit. A bot that only mass-bans or mass-kicks members is not stopped. Counting them could catch legitimate moderation bots.
+### Bot kicks and bans
+- Kicks and bans by a bot count toward the bot destructive limit (default 3 in 60s, `bot_threshold`), together with its channel and role actions.
+- This applies to moderation bots too, even trusted ones. A legitimate burst of bans gets the bot and its adder banned and locks the server, so raise `bot_threshold` if a moderation bot bans in bursts.
+- Unlock does not unban the members a raiding bot removed.
