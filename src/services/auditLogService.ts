@@ -30,8 +30,28 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface CachedAuditEntry {
+  action: AuditLogEvent | null;
+  entryId: string;
+  targetId: string | null;
+  executorId: string;
+  executorUsername: string;
+  executorIsBot: boolean;
+  reason: string | null;
+  createdTimestamp: number;
+  cachedAt: number;
+}
+
+const AUDIT_CACHE_TTL_MS = 15_000;
+const AUDIT_CACHE_MAX_PER_GUILD = 300;
+const UNFILTERED_FETCH_LIMIT = 50;
+const TYPED_FETCH_LIMIT = 25;
+
 export class AuditLogService {
   private readonly processedEntryIds = new Set<string>();
+  private readonly cachedEntries = new Map<string, CachedAuditEntry[]>();
+  private readonly inflightUnfiltered = new Map<string, Promise<boolean>>();
+  private readonly inflightTyped = new Map<string, Promise<boolean>>();
 
   constructor(private readonly db: RaidDatabase) {}
 
@@ -67,6 +87,155 @@ export class AuditLogService {
     return BigInt(entryId) > BigInt(cursor);
   }
 
+  private lookupCachedActor(params: {
+    guildId: string;
+    actions: AuditLogEvent[];
+    targetId: string;
+    maxAgeMs: number;
+  }): AuditActorResolution | null {
+    const list = this.cachedEntries.get(params.guildId);
+    if (!list || list.length === 0) {
+      return null;
+    }
+    const now = Date.now();
+    const actionSet = new Set(params.actions);
+
+    let best: CachedAuditEntry | null = null;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const item = list[i]!;
+      if (now - item.cachedAt > AUDIT_CACHE_TTL_MS) {
+        continue;
+      }
+      if (now - item.createdTimestamp > params.maxAgeMs) {
+        continue;
+      }
+      if (item.targetId !== params.targetId) {
+        continue;
+      }
+      if (item.action !== null && !actionSet.has(item.action)) {
+        continue;
+      }
+      if (!best || item.createdTimestamp > best.createdTimestamp) {
+        best = item;
+      }
+    }
+
+    if (!best) {
+      return null;
+    }
+    this.markEntryProcessed(params.guildId, best.entryId);
+    return {
+      auditLogId: best.entryId,
+      executorId: best.executorId,
+      executorUsername: best.executorUsername,
+      executorIsBot: best.executorIsBot,
+      reason: best.reason,
+    };
+  }
+
+  private storeEntriesInCache(
+    guild: Guild,
+    fallbackAction: AuditLogEvent | null,
+    entries: Iterable<GuildAuditLogsEntry>,
+  ): Promise<void> {
+    const guildId = guild.id;
+    return (async () => {
+      const now = Date.now();
+      const existing = (this.cachedEntries.get(guildId) ?? []).filter(
+        (item) => now - item.cachedAt <= AUDIT_CACHE_TTL_MS,
+      );
+      const seenIds = new Set(existing.map((item) => item.entryId));
+
+      for (const entry of entries) {
+        if (seenIds.has(entry.id)) {
+          continue;
+        }
+        const executor = await this.resolveExecutorUser(guild, entry);
+        if (!executor) {
+          continue;
+        }
+        const entryAction =
+          typeof entry.action === 'number' ? entry.action : fallbackAction;
+        existing.push({
+          action: entryAction,
+          entryId: entry.id,
+          targetId: this.extractTargetId(entry),
+          executorId: executor.id,
+          executorUsername: executor.username,
+          executorIsBot: executor.bot,
+          reason: entry.reason ?? null,
+          createdTimestamp: entry.createdTimestamp ?? now,
+          cachedAt: now,
+        });
+        seenIds.add(entry.id);
+      }
+
+      existing.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+      const trimmed =
+        existing.length > AUDIT_CACHE_MAX_PER_GUILD
+          ? existing.slice(existing.length - AUDIT_CACHE_MAX_PER_GUILD)
+          : existing;
+      this.cachedEntries.set(guildId, trimmed);
+    })();
+  }
+
+  private async fetchAndCacheAuditLogs(params: {
+    guild: Guild;
+    action?: AuditLogEvent;
+  }): Promise<boolean> {
+    const guildId = params.guild.id;
+    const isUnfiltered = params.action === undefined;
+    const inflightMap = isUnfiltered ? this.inflightUnfiltered : this.inflightTyped;
+    const key = isUnfiltered ? guildId : `${guildId}:${params.action}`;
+
+    const existingPromise = inflightMap.get(key);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = (async (): Promise<boolean> => {
+      try {
+        const logs = await runWithRetry(
+          () =>
+            isUnfiltered
+              ? params.guild.fetchAuditLogs({ limit: UNFILTERED_FETCH_LIMIT })
+              : params.guild.fetchAuditLogs({
+                  type: params.action,
+                  limit: TYPED_FETCH_LIMIT,
+                }),
+          {
+            context: isUnfiltered
+              ? 'fetch_audit_log_unfiltered'
+              : `fetch_audit_log_${params.action}`,
+            maxAttempts: 2,
+            baseDelayMs: 200,
+          },
+        );
+        await this.storeEntriesInCache(
+          params.guild,
+          params.action ?? null,
+          logs.entries.values(),
+        );
+        return true;
+      } catch (error) {
+        logger.warn(
+          {
+            guildId,
+            action: params.action ?? 'unfiltered',
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'Could not read Discord audit log for event',
+        );
+        return false;
+      } finally {
+        inflightMap.delete(key);
+      }
+    })();
+
+    inflightMap.set(key, promise);
+    return promise;
+  }
+
   public async findActorForEvent(params: {
     guild: Guild;
     action: AuditLogEvent;
@@ -74,60 +243,55 @@ export class AuditLogService {
     maxAgeMs?: number;
     retryAttempts?: number;
     retryDelayMs?: number;
+    preferUnfiltered?: boolean;
   }): Promise<AuditActorResolution | null> {
     const maxAgeMs = params.maxAgeMs ?? 20_000;
     const retryAttempts = params.retryAttempts ?? 3;
-    const retryDelayMs = params.retryDelayMs ?? 250;
+    const retryDelayMs = params.retryDelayMs ?? 120;
+
+    // 0ms fast path: check entries already fetched for concurrent raid events
+    const immediateHit = this.lookupCachedActor({
+      guildId: params.guild.id,
+      actions: [params.action],
+      targetId: params.targetId,
+      maxAgeMs,
+    });
+    if (immediateHit) {
+      return immediateHit;
+    }
 
     for (let attempt = 1; attempt <= retryAttempts; attempt += 1) {
-      try {
-        const logs = await runWithRetry(
-          () =>
-            params.guild.fetchAuditLogs({
-              type: params.action,
-              limit: 10,
-            }),
-          { context: `fetch_audit_log_${params.action}` },
-        );
+      const ok = await this.fetchAndCacheAuditLogs({
+        guild: params.guild,
+        action: params.preferUnfiltered && attempt === 1 ? undefined : params.action,
+      });
 
-        const now = Date.now();
-        for (const entry of logs.entries.values()) {
-          if (now - entry.createdTimestamp > maxAgeMs) {
-            continue;
-          }
-          const entryTargetId = this.extractTargetId(entry);
-          if (entryTargetId !== params.targetId) {
-            continue;
-          }
-          const executor = await this.resolveExecutorUser(params.guild, entry);
-          if (!executor) {
-            continue;
-          }
-          this.markEntryProcessed(params.guild.id, entry.id);
-          return {
-            auditLogId: entry.id,
-            executorId: executor.id,
-            executorUsername: executor.username,
-            executorIsBot: executor.bot,
-            reason: entry.reason ?? null,
-          };
-        }
-      } catch (error) {
-        logger.warn(
-          {
-            guildId: params.guild.id,
-            action: params.action,
-            targetId: params.targetId,
-            attempt,
-            err: error instanceof Error ? error.message : String(error),
-          },
-          'Could not read Discord audit log for event',
-        );
+      const hit = this.lookupCachedActor({
+        guildId: params.guild.id,
+        actions: [params.action],
+        targetId: params.targetId,
+        maxAgeMs,
+      });
+      if (hit) {
+        return hit;
+      }
+
+      if (!ok) {
         return null;
       }
 
       if (attempt < retryAttempts && retryDelayMs > 0) {
         await sleep(retryDelayMs);
+        // Re-check cache in case a sibling event refreshed it while we waited
+        const delayedHit = this.lookupCachedActor({
+          guildId: params.guild.id,
+          actions: [params.action],
+          targetId: params.targetId,
+          maxAgeMs,
+        });
+        if (delayedHit) {
+          return delayedHit;
+        }
       }
     }
     return null;
@@ -143,24 +307,50 @@ export class AuditLogService {
   }): Promise<AuditActorResolution | null> {
     const maxAgeMs = params.maxAgeMs ?? 25_000;
     const retryAttempts = params.retryAttempts ?? 4;
-    const retryDelayMs = params.retryDelayMs ?? 300;
+    const retryDelayMs = params.retryDelayMs ?? 120;
+
+    // 0ms fast path: check shared guild cache across all candidate action types
+    const immediateHit = this.lookupCachedActor({
+      guildId: params.guild.id,
+      actions: params.actions,
+      targetId: params.targetId,
+      maxAgeMs,
+    });
+    if (immediateHit) {
+      return immediateHit;
+    }
 
     for (let attempt = 1; attempt <= retryAttempts; attempt += 1) {
-      for (const action of params.actions) {
-        const result = await this.findActorForEvent({
-          guild: params.guild,
-          action,
-          targetId: params.targetId,
-          maxAgeMs,
-          retryAttempts: 1,
-          retryDelayMs: 0,
-        });
-        if (result) {
-          return result;
-        }
+      // Single coalesced unfiltered fetch resolves all candidate action types in 1 REST call
+      const ok = await this.fetchAndCacheAuditLogs({
+        guild: params.guild,
+      });
+
+      const hit = this.lookupCachedActor({
+        guildId: params.guild.id,
+        actions: params.actions,
+        targetId: params.targetId,
+        maxAgeMs,
+      });
+      if (hit) {
+        return hit;
       }
+
+      if (!ok) {
+        return null;
+      }
+
       if (attempt < retryAttempts && retryDelayMs > 0) {
         await sleep(retryDelayMs);
+        const delayedHit = this.lookupCachedActor({
+          guildId: params.guild.id,
+          actions: params.actions,
+          targetId: params.targetId,
+          maxAgeMs,
+        });
+        if (delayedHit) {
+          return delayedHit;
+        }
       }
     }
     return null;
@@ -333,6 +523,10 @@ export class AuditLogService {
       if (!entry.executor.partial) {
         return entry.executor;
       }
+      const cached = guild.client.users.cache.get(entry.executor.id);
+      if (cached && !cached.partial) {
+        return cached;
+      }
       try {
         return await guild.client.users.fetch(entry.executor.id);
       } catch {
@@ -340,6 +534,10 @@ export class AuditLogService {
       }
     }
     if (entry.executorId) {
+      const cached = guild.client.users.cache.get(entry.executorId);
+      if (cached && !cached.partial) {
+        return cached;
+      }
       try {
         return await guild.client.users.fetch(entry.executorId);
       } catch {

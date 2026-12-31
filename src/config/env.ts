@@ -79,7 +79,7 @@ export const DEFAULT_GUILD_CONFIG = {
   memberActionWindowSec: 60,
   memberModerationThreshold: 2,
   memberModerationWindowSec: 60,
-  botDestructiveThreshold: 3,
+  botDestructiveThreshold: 2,
   botDestructiveWindowSec: 60,
   externalAppBurstThreshold: 4,
   externalAppBurstWindowSec: 15,

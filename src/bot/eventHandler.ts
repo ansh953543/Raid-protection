@@ -198,7 +198,8 @@ export function registerDiscordEventHandlers(params: {
         targetId: member.id,
         maxAgeMs: 25_000,
         retryAttempts: 4,
-        retryDelayMs: 350,
+        retryDelayMs: 120,
+        preferUnfiltered: true,
       });
       if (actor && actor.executorId !== guild.client.user?.id) {
         const targetUsername = member.user?.username ?? 'unknown';
@@ -261,7 +262,8 @@ export function registerDiscordEventHandlers(params: {
         targetId: ban.user.id,
         maxAgeMs: 25_000,
         retryAttempts: 4,
-        retryDelayMs: 350,
+        retryDelayMs: 120,
+        preferUnfiltered: true,
       });
       if (actor && actor.executorId !== guild.client.user?.id) {
         const targetUsername = ban.user.username ?? 'unknown';
@@ -342,6 +344,9 @@ export function registerDiscordEventHandlers(params: {
       guild,
       action: AuditLogEvent.ChannelCreate,
       targetId: channel.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor || actor.executorId === guild.client.user?.id) {
       return;
@@ -423,6 +428,9 @@ export function registerDiscordEventHandlers(params: {
       guild,
       action: AuditLogEvent.ChannelDelete,
       targetId: channel.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor) {
       return;
@@ -541,7 +549,7 @@ export function registerDiscordEventHandlers(params: {
           targetId: newChannel.id,
           maxAgeMs: 25_000,
           retryAttempts: 4,
-          retryDelayMs: 300,
+          retryDelayMs: 120,
         })
       : await auditLogService.findActorForEvent({
           guild,
@@ -549,7 +557,8 @@ export function registerDiscordEventHandlers(params: {
           targetId: newChannel.id,
           maxAgeMs: 25_000,
           retryAttempts: 4,
-          retryDelayMs: 300,
+          retryDelayMs: 120,
+          preferUnfiltered: true,
         });
     if (!actor) {
       return;
@@ -634,6 +643,9 @@ export function registerDiscordEventHandlers(params: {
       guild,
       action: AuditLogEvent.RoleCreate,
       targetId: role.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor || actor.executorId === guild.client.user?.id) {
       return;
@@ -715,6 +727,9 @@ export function registerDiscordEventHandlers(params: {
       guild,
       action: AuditLogEvent.RoleDelete,
       targetId: role.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor) {
       return;
@@ -803,6 +818,9 @@ export function registerDiscordEventHandlers(params: {
       guild,
       action: AuditLogEvent.RoleUpdate,
       targetId: newRole.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor || actor.executorId === guild.client.user?.id) {
       return;
@@ -820,9 +838,7 @@ export function registerDiscordEventHandlers(params: {
       auditLogId: actor.auditLogId,
     });
 
-    const abusiveReason = isAbusiveName(newRole.name)
-      ? `Abusive role rename: "${sanitizeDiscordText(newRole.name, 60)}"`
-      : null;
+    const botImmediateReason = BotMonitorModule.isEscalatedDangerousRoleMutation(oldRole, newRole);
 
     if (actor.executorIsBot) {
       await botMonitorModule.recordAndEvaluateBotOrAdderAction({
@@ -835,7 +851,7 @@ export function registerDiscordEventHandlers(params: {
         targetName: newRole.name,
         auditLogId: actor.auditLogId,
         isDestructive: Boolean(mutationReason || nameChanged),
-        abusiveReason,
+        abusiveReason: botImmediateReason,
       });
     } else {
       await memberRaidModule.evaluateHumanDestructiveAction({
@@ -904,6 +920,9 @@ export function registerDiscordEventHandlers(params: {
       guild: newGuild,
       action: AuditLogEvent.GuildUpdate,
       targetId: newGuild.id,
+      retryAttempts: 4,
+      retryDelayMs: 120,
+      preferUnfiltered: true,
     });
     if (!actor || actor.executorId === newGuild.client.user?.id) {
       return;

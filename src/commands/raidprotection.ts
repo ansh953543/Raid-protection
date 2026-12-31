@@ -40,7 +40,7 @@ export function buildRaidProtectionCommand(): SlashCommandBuilder {
         o.setName('member_mod_window_sec').setDescription('Member mass kick/ban window in seconds (default 60)').setMinValue(5).setMaxValue(3600),
       )
       .addIntegerOption((o) =>
-        o.setName('bot_threshold').setDescription('Bot destructive actions threshold (default 3)').setMinValue(1).setMaxValue(50),
+        o.setName('bot_threshold').setDescription('Bot destructive actions threshold (default 2)').setMinValue(1).setMaxValue(50),
       )
       .addIntegerOption((o) =>
         o.setName('bot_window_sec').setDescription('Bot threshold window in seconds (default 60)').setMinValue(5).setMaxValue(3600),

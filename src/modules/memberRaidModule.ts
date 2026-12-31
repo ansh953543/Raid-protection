@@ -394,10 +394,14 @@ export class MemberRaidModule {
       const actionsTaken: string[] = [];
       const failures: ActionFailure[] = [];
 
-      const botMember = await runWithRetry(() => guild.members.fetchMe(), {
-        context: 'member_raid_fetch_me',
-      });
-      const targetMember = await guild.members.fetch(actorId).catch(() => null);
+      const botMember =
+        guild.members.me ??
+        (await runWithRetry(() => guild.members.fetchMe(), {
+          context: 'member_raid_fetch_me',
+        }));
+      const targetMember =
+        guild.members.cache.get(actorId) ??
+        (await guild.members.fetch(actorId).catch(() => null));
       const reason = `Exceeded destructive action threshold (${recentCount}/${config.memberActionThreshold} within ${config.memberActionWindowSec}s)`;
 
       if (targetMember) {
@@ -412,7 +416,7 @@ export class MemberRaidModule {
               await runWithRetry(
                 () =>
                   targetMember.kick(`BRAF-RP Member Raid [${incidentId}]: ${reason}`),
-                { context: 'member_raid_kick' },
+                { context: 'member_raid_kick', maxAttempts: 2, baseDelayMs: 120 },
               );
               this.db.recordKickedRaider({
                 guildId: guild.id,
@@ -492,7 +496,7 @@ export class MemberRaidModule {
         createdAt: new Date().toISOString(),
       });
 
-      await sendOwnerDmReport(guild, {
+      const dmPromise = sendOwnerDmReport(guild, {
         title: `${this.dryRun ? '[DRY RUN] ' : ''}Member Raid Action Taken [${incidentId}]`,
         severity: 'CRITICAL',
         description: `${this.dryRun ? 'DRY RUN MODE — No actions were executed.\n' : ''}Detected destructive member activity by **${formatUserIdentity(actorId, actorUsername)}** in **${guild.name}**.`,
@@ -509,10 +513,10 @@ export class MemberRaidModule {
           },
         ],
         failures,
-      });
+      }).catch(() => undefined);
 
       // If damage happened on this OR any earlier action in the burst window and auto-lockdown is enabled,
-      // activate lockdown (which locks all channels and strips ALL removable roles from ALL members & bots).
+      // activate lockdown IMMEDIATELY without waiting for owner DM delivery.
       const structuralActionTypes = new Set(MEMBER_DESTRUCTIVE_ACTION_TYPES);
       const anyStructuralDamageInWindow =
         params.structuralDamageOccurred ||
@@ -530,6 +534,7 @@ export class MemberRaidModule {
           await this.lockdownService.activateLockdown({
             guild,
             reason: `Member raid damage by ${formatUserIdentity(actorId, actorUsername)} (${incidentId})`,
+            incidentType: 'MEMBER_RAID',
             triggeredBy: { id: actorId, username: actorUsername },
             incidentWindowStartMs: earliestActionMs,
           });
@@ -545,6 +550,8 @@ export class MemberRaidModule {
           );
         }
       }
+
+      await dmPromise;
 
       logger.warn(
         {

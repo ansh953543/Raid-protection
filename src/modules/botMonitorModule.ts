@@ -7,11 +7,13 @@ import {
   type GuildMember,
   type Role,
 } from 'discord.js';
+import { env } from '../config/env.js';
 import type { RaidDatabase } from '../db/database.js';
 import { runAdvisoryBotLookup } from '../services/advisoryLookup.js';
 import type { AuditLogService } from '../services/auditLogService.js';
 import type { LockdownService } from '../services/lockdownService.js';
 import { sendOwnerDmReport } from '../services/ownerNotifier.js';
+import { runWithRetry } from '../services/rateLimiter.js';
 import {
   checkMemberActionability,
   formatUserIdentity,
@@ -19,9 +21,7 @@ import {
   sanitizeDiscordText,
   toFailure,
 } from '../services/safetyChecks.js';
-import { env } from '../config/env.js';
-import { runWithRetry } from '../services/rateLimiter.js';
-import type { ActionFailure } from '../types/raid.js';
+import type { ActionFailure, MonitoredBotRecord } from '../types/raid.js';
 import { logger } from '../utils/logger.js';
 
 export interface BotMonitorModuleOptions {
@@ -29,7 +29,7 @@ export interface BotMonitorModuleOptions {
   dryRun?: boolean;
 }
 
-// Stops the queued events of one raid from banning and reporting the same adder repeatedly.
+// Prevents duplicate adder bans/DMs when a raiding bot triggers multiple events at once.
 const ADDER_BAN_DEDUPE_MS = 60_000;
 
 export class BotMonitorModule {
@@ -57,10 +57,32 @@ export class BotMonitorModule {
     const botId = member.id;
     const botUsername = member.user.username;
 
-    // Fetch user flags to accurately check VerifiedBot
-    const fetchedUser = await member.user.fetch(true).catch(() => member.user);
+    // Check flags synchronously first; only hit REST if user flags are missing
+    const fetchedUser =
+      member.user.flags !== null && member.user.flags !== undefined
+        ? member.user
+        : await member.user.fetch(true).catch(() => member.user);
     const isVerified = fetchedUser.flags?.has(UserFlags.VerifiedBot) ?? false;
     const isTrusted = this.db.isTrustedEntity(guild.id, botId, 'bot');
+    const config = this.db.getGuildConfig(guild.id);
+    const monitorUntil = new Date(
+      Date.now() + config.unverifiedBotMonitorHours * 3600_000,
+    ).toISOString();
+
+    // IMMEDIATELY record unverified/untrusted bots BEFORE audit log or web lookup
+    // so a raid bot that starts nuking within 1 second of joining is already monitored.
+    if (!isVerified && !isTrusted) {
+      this.db.upsertMonitoredBot({
+        guildId: guild.id,
+        botId,
+        botUsername,
+        adderId: 'unknown',
+        adderUsername: 'unknown',
+        isVerified,
+        isTrusted,
+        monitorUntil,
+      });
+    }
 
     // Find who added the bot from audit logs
     const adder = await this.auditLogService.findActorForEvent({
@@ -68,24 +90,13 @@ export class BotMonitorModule {
       action: AuditLogEvent.BotAdd,
       targetId: botId,
       maxAgeMs: 60_000,
+      preferUnfiltered: true,
     });
 
     const adderId = adder?.executorId ?? 'unknown';
     const adderUsername = adder?.executorUsername ?? 'unknown';
 
-    // Run hardened whole-internet advisory lookup
-    const lookup = await this.advisoryLookup({
-      botId,
-      botUsername,
-      discordVerifiedFlag: isVerified,
-      inTrustedBotsList: isTrusted,
-    });
-
-    const config = this.db.getGuildConfig(guild.id);
-    if (!isVerified && !isTrusted) {
-      const monitorUntil = new Date(
-        Date.now() + config.unverifiedBotMonitorHours * 3600_000,
-      ).toISOString();
+    if (!isVerified && !isTrusted && adder) {
       this.db.upsertMonitoredBot({
         guildId: guild.id,
         botId,
@@ -97,6 +108,14 @@ export class BotMonitorModule {
         monitorUntil,
       });
     }
+
+    // Run hardened whole-internet advisory lookup (after monitoring is already active!)
+    const lookup = await this.advisoryLookup({
+      botId,
+      botUsername,
+      discordVerifiedFlag: isVerified,
+      inTrustedBotsList: isTrusted,
+    });
 
     const incidentId = `BOT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const sourceLines = lookup.sources.map(
@@ -114,7 +133,7 @@ export class BotMonitorModule {
       ? 'Verified by Discord. Routine monitoring is relaxed, but bot remains STRICTLY subject to destructive-action limits.'
       : isTrusted
         ? 'On owner trusted-bots list. Routine monitoring is reduced, but bot remains STRICTLY subject to destructive-action limits.'
-        : `UNVERIFIED & UNTRUSTED: High-alert monitoring active for ${config.unverifiedBotMonitorHours}h on BOTH the bot and adder (${formatUserIdentity(adderId, adderUsername)}). The adder is banned if this bot raids.`;
+        : `UNVERIFIED & UNTRUSTED: High-alert monitoring active for ${config.unverifiedBotMonitorHours}h on BOTH the bot and adder (${formatUserIdentity(adderId, adderUsername)}). Adder is NOT auto-banned/stripped.`;
 
     this.db.saveIncident({
       id: incidentId,
@@ -136,18 +155,12 @@ export class BotMonitorModule {
       createdAt: new Date().toISOString(),
     });
 
-    const lockState = this.db.getLockdownState(guild.id);
-    const lockdownWarning =
-      lockState && lockState.phase !== 'IDLE'
-        ? `\n**The server is still in lockdown (${lockState.incidentId}).** Run \`/raidprotection unlock\` before testing or resuming normal use.`
-        : '';
-
     await sendOwnerDmReport(guild, {
       title: `${!isVerified && !isTrusted ? 'ALERT: Unverified' : 'Notice:'} Bot Joined [${incidentId}]`,
       severity: !isVerified && !isTrusted ? 'HIGH' : 'INFO',
       description:
         `A bot was added to **${sanitizeDiscordText(guild.name, 80)}**.\n` +
-        `${lookup.advisoryOnlyNotice}${lockdownWarning}`,
+        `${lookup.advisoryOnlyNotice}`,
       fields: [
         {
           name: 'Bot Identity',
@@ -297,11 +310,9 @@ export class BotMonitorModule {
     const config = this.db.getGuildConfig(guild.id);
     const monitored = this.db.getActiveMonitoredBotByActor(guild.id, actorId);
 
-    // Sent without waiting, so a slow or rate-limited DM never delays the ban below.
-    let monitoringReport: Promise<unknown> = Promise.resolve();
-
-    // 1. If actor is a monitored unverified bot OR its adder, send detailed monitoring report to owner
-    if (monitored) {
+    // Helper for owner DM report on monitored activity (never blocks bot ban/lockdown!)
+    const sendMonitoredDm = (): Promise<unknown> | void => {
+      if (!monitored) return;
       const roleLabel = actorId === monitored.botId ? 'Unverified Bot' : 'Bot Adder';
       logger.info(
         {
@@ -314,7 +325,7 @@ export class BotMonitorModule {
         'Monitored bot/adder activity recorded',
       );
 
-      monitoringReport = sendOwnerDmReport(guild, {
+      return sendOwnerDmReport(guild, {
         title: `Monitored ${roleLabel} Activity`,
         severity: params.isDestructive || params.abusiveReason ? 'HIGH' : 'INFO',
         description:
@@ -327,34 +338,18 @@ export class BotMonitorModule {
             inline: false,
           },
         ],
-      });
-    }
+      }).catch(() => undefined);
+    };
 
-    try {
-      await this.enforceBotLimit(params, config);
-    } finally {
-      await monitoringReport;
-    }
-  }
-
-  private async enforceBotLimit(
-    params: {
-      guild: Guild;
-      actorId: string;
-      actorUsername: string;
-      actorIsBot: boolean;
-      isDestructive: boolean;
-      abusiveReason?: string | null;
-    },
-    config: ReturnType<RaidDatabase['getGuildConfig']>,
-  ): Promise<void> {
-    const { guild, actorId, actorUsername, actorIsBot } = params;
-
-    // 2. Enforce destructive-action limit for ALL bots (even verified and trusted bots!)
+    // 1. Human monitored adder: only report to owner DM (never auto-ban/kick/strip adder for adding alone)
     if (!actorIsBot) {
+      await sendMonitoredDm();
       return;
     }
+
+    // 2. Enforce destructive-action limit for ALL bots FIRST — before any DM round-trip!
     if (!params.isDestructive && !params.abusiveReason) {
+      void sendMonitoredDm();
       return;
     }
 
@@ -365,6 +360,7 @@ export class BotMonitorModule {
     const exceededLimit = recentCount >= config.botDestructiveThreshold;
 
     if (!isAbusiveImmediate && !exceededLimit) {
+      void sendMonitoredDm();
       return;
     }
 
@@ -375,10 +371,32 @@ export class BotMonitorModule {
     this.activeTriggers.add(triggerKey);
 
     try {
-      const botMember = await guild.members.fetch(actorId).catch(() => null);
+      // Check cache synchronously first — never waste an HTTP GET before banning a raid bot
+      const botMember = guild.members.cache.get(actorId) ?? null;
       const reason = params.abusiveReason
         ? `Malicious bot activity (${params.abusiveReason}) by ${formatUserIdentity(actorId, actorUsername)}`
         : `Bot destructive threshold exceeded (${recentCount}/${config.botDestructiveThreshold} in ${config.botDestructiveWindowSec}s) by ${formatUserIdentity(actorId, actorUsername)}`;
+
+      if (this.lockdownService.isLockedOrTransitioning(guild.id)) {
+        const existingLockdown = this.db.getLockdownState(guild.id);
+        await this.banRaidingBotDuringLockdown({
+          guild,
+          botId: actorId,
+          botUsername: actorUsername,
+          botMember,
+          reason,
+          incidentId: existingLockdown?.incidentId ?? 'active-lockdown',
+        });
+        await this.banBotAdder({
+          guild,
+          botId: actorId,
+          botUsername: actorUsername,
+          reason,
+          monitored,
+        });
+        void sendMonitoredDm();
+        return;
+      }
 
       logger.error(
         {
@@ -391,138 +409,288 @@ export class BotMonitorModule {
 
       const earliestActionMs = this.db.getEarliestRecentActionTimestamp(guild.id, actorId, windowMs);
 
-      let adderReport: Promise<unknown> = Promise.resolve();
       await this.lockdownService.activateLockdown({
         guild,
         reason,
+        incidentType: 'MALICIOUS_BOT',
         triggeredBy: { id: actorId, username: actorUsername },
         botToRemoveFirst: botMember,
+        botIdToRemoveFirst: { id: actorId, username: actorUsername },
+        // Ban the raiding bot's adder immediately after the bot — before snapshot/channel locks finish!
+        onBotRemovedFirst: () =>
+          this.banBotAdder({
+            guild,
+            botId: actorId,
+            botUsername: actorUsername,
+            reason,
+            monitored,
+          }),
         incidentWindowStartMs: earliestActionMs,
-        afterBotRemoved: async () => {
-          try {
-            ({ report: adderReport } = await this.banBotAdder(guild, actorId, actorUsername, reason));
-          } catch (error) {
-            logger.error(
-              { guildId: guild.id, botId: actorId, err: error instanceof Error ? error.message : String(error) },
-              'Failed to handle the adder of a raiding bot',
-            );
-          }
-        },
       });
-      await adderReport;
+
+      // Notify monitored activity after lockdown/ban has already started/finished
+      void sendMonitoredDm();
     } finally {
       this.activeTriggers.delete(triggerKey);
     }
   }
 
-  private async findBotAdder(
-    guild: Guild,
-    botId: string,
-  ): Promise<{ id: string; username: string } | null> {
-    const entry = await this.auditLogService.findActorForEvent({
-      guild,
-      action: AuditLogEvent.BotAdd,
-      targetId: botId,
-      maxAgeMs: Number.MAX_SAFE_INTEGER,
-      retryAttempts: 1,
-    });
-    if (entry) {
-      return { id: entry.executorId, username: entry.executorUsername };
-    }
-
-    // Audit entry no longer among the recent ones: use what was saved when the bot joined.
-    const joined = this.db
-      .listIncidents(guild.id, 50)
-      .find((i) => i.type === 'BOT_JOIN' && i.details['botId'] === botId);
-    const id = joined?.details['adderId'];
-    if (typeof id !== 'string' || id === 'unknown') {
-      return null;
-    }
-    return { id, username: String(joined?.details['adderUsername'] ?? 'unknown') };
-  }
-
-  /**
-   * Bans the user who added a raiding bot. The server owner and trusted users are never banned.
-   * Returns the pending owner DM wrapped in an object so the caller does not wait on it
-   * before starting the lockdown.
-   */
-  private async banBotAdder(
-    guild: Guild,
-    botId: string,
-    botUsername: string,
-    reason: string,
-  ): Promise<{ report: Promise<unknown> }> {
-    const adder = await this.findBotAdder(guild, botId);
-    const dedupeKey = `${guild.id}:${botId}:${adder?.id ?? 'unknown'}`;
-    if (Date.now() - (this.handledAdders.get(dedupeKey) ?? 0) < ADDER_BAN_DEDUPE_MS) {
-      return { report: Promise.resolve() };
-    }
-    this.handledAdders.set(dedupeKey, Date.now());
-
-    const incidentId = `ADD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const bot = formatUserIdentity(botId, botUsername);
-    const who = adder ? formatUserIdentity(adder.id, adder.username) : 'unknown';
+  private async banRaidingBotDuringLockdown(params: {
+    guild: Guild;
+    botId: string;
+    botUsername: string;
+    botMember: GuildMember | null;
+    reason: string;
+    incidentId: string;
+  }): Promise<void> {
+    const { guild, botId, botUsername, botMember, reason, incidentId } = params;
+    const actionsTaken: string[] = [];
     const failures: ActionFailure[] = [];
-    let outcome = '';
-    const fail = (why: string): void => {
-      failures.push(
-        toFailure('user', adder?.id ?? 'unknown', adder?.username ?? 'unknown', 'ban_bot_adder', why),
-      );
-      outcome = `Adder NOT banned: ${why}`;
-    };
 
-    if (!adder) {
-      fail('Could not find who added the bot.');
-    } else if (adder.id === guild.ownerId) {
-      fail('The server owner added this bot, and Discord does not allow banning the owner.');
-    } else if (this.db.isTrustedEntity(guild.id, adder.id, 'user')) {
-      fail('They are on your trusted-users list.');
-    } else {
-      try {
-        const me = await guild.members.fetchMe();
-        const member = await guild.members.fetch(adder.id).catch(() => null);
-        const check = member ? checkMemberActionability(guild, me, member, 'ban') : null;
-        if (check && !check.allowed) {
-          fail(check.reason ?? 'Blocked by Discord hierarchy');
-        } else if (this.dryRun) {
-          outcome = `[DRY RUN] WOULD BAN bot adder ${who}`;
+    const botMe =
+      guild.members.me ??
+      (await runWithRetry(() => guild.members.fetchMe(), {
+        context: 'lockdown_active_bot_fetch_me',
+      }));
+
+    if (botMember) {
+      const check = checkMemberActionability(guild, botMe, botMember, 'ban');
+      if (check.allowed) {
+        if (this.dryRun) {
+          actionsTaken.push(`[DRY RUN] WOULD BAN raiding bot ${formatUserIdentity(botId, botUsername)}`);
         } else {
-          await runWithRetry(
-            () =>
-              guild.members.ban(adder.id, {
-                reason: `BRAF-RP [${incidentId}]: added raiding bot ${bot}`,
-              }),
-            { context: 'ban_bot_adder' },
-          );
-          outcome = `Banned bot adder ${who}`;
+          try {
+            await runWithRetry(
+              () => botMember.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
+              { context: 'lockdown_active_ban_bot', maxAttempts: 2, baseDelayMs: 120 },
+            );
+            actionsTaken.push(`Banned raiding bot ${formatUserIdentity(botId, botUsername)}`);
+          } catch (error) {
+            failures.push(
+              toFailure('bot', botId, botUsername, 'ban_raiding_bot', error instanceof Error ? error.message : String(error)),
+            );
+          }
         }
-      } catch (error) {
-        fail(error instanceof Error ? error.message : String(error));
+      } else {
+        failures.push(
+          toFailure('bot', botId, botUsername, 'ban_raiding_bot', check.reason ?? 'Blocked by Discord hierarchy'),
+        );
+      }
+    } else if (
+      botId !== guild.ownerId &&
+      botId !== botMe.id &&
+      botMe.permissions.has(PermissionFlagsBits.BanMembers) &&
+      typeof guild.members.ban === 'function'
+    ) {
+      if (this.dryRun) {
+        actionsTaken.push(`[DRY RUN] WOULD BAN raiding bot ${formatUserIdentity(botId, botUsername)}`);
+      } else {
+        try {
+          await runWithRetry(
+            () => guild.members.ban(botId, { reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
+            { context: 'lockdown_active_ban_bot_by_id', maxAttempts: 2, baseDelayMs: 120 },
+          );
+          actionsTaken.push(`Banned raiding bot ${formatUserIdentity(botId, botUsername)}`);
+        } catch (error) {
+          failures.push(
+            toFailure('bot', botId, botUsername, 'ban_raiding_bot', error instanceof Error ? error.message : String(error)),
+          );
+        }
       }
     }
 
-    this.db.saveIncident({
-      id: incidentId,
-      guildId: guild.id,
-      type: 'BOT_JOIN',
+    await sendOwnerDmReport(guild, {
+      title: `${this.dryRun ? '[DRY RUN] ' : ''}Raiding Bot During Active Lockdown [${incidentId}]`,
       severity: 'CRITICAL',
-      summary: `${outcome} (added raiding bot ${bot})`.slice(0, 300),
-      details: { raidingBotId: botId, adderId: adder?.id ?? 'unknown', reason },
-      actionsTaken: [outcome],
+      description:
+        `A raiding bot acted while lockdown **${incidentId}** was already active on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+        `${sanitizeDiscordText(reason, 400)}`,
+      fields: [
+        {
+          name: 'Bot Action',
+          value: actionsTaken.join('\n') || 'Failed to ban (see failures)',
+          inline: false,
+        },
+      ],
       failures,
-      createdAt: new Date().toISOString(),
-    });
-
-    const report = sendOwnerDmReport(guild, {
-      title: `Raiding Bot Adder [${incidentId}]`,
-      severity: 'CRITICAL',
-      description: `${bot} raided the server.\nAdded by: ${who}\n${outcome}`,
-      failures,
-    });
-    return { report };
+    }).catch(() => undefined);
   }
 
-  public static isDangerousRoleMutation(oldRole: Role, newRole: Role): string | null {
+  private async banBotAdder(params: {
+    guild: Guild;
+    botId: string;
+    botUsername: string;
+    reason: string;
+    monitored: MonitoredBotRecord | null;
+  }): Promise<void> {
+    const { guild, botId, botUsername, reason, monitored } = params;
+
+    let adderId: string | null =
+      monitored && monitored.botId === botId && monitored.adderId !== 'unknown'
+        ? monitored.adderId
+        : null;
+    let adderUsername: string =
+      monitored && monitored.botId === botId && monitored.adderUsername !== 'unknown'
+        ? monitored.adderUsername
+        : 'unknown';
+
+    if (!adderId) {
+      // Use a typed BotAdd lookup so channel/role delete spam doesn't push BotAdd out of an unfiltered log
+      const resolved = await this.auditLogService.findActorForEvent({
+        guild,
+        action: AuditLogEvent.BotAdd,
+        targetId: botId,
+        maxAgeMs: 365 * 86_400_000,
+        retryAttempts: 1,
+        preferUnfiltered: false,
+      });
+      if (resolved) {
+        adderId = resolved.executorId;
+        adderUsername = resolved.executorUsername;
+      }
+    }
+
+    if (!adderId) {
+      return;
+    }
+
+    const dedupeKey = `${guild.id}:${botId}:${adderId}`;
+    const lastHandled = this.handledAdders.get(dedupeKey) ?? 0;
+    const now = Date.now();
+    if (now - lastHandled < ADDER_BAN_DEDUPE_MS) {
+      return;
+    }
+    this.handledAdders.set(dedupeKey, now);
+
+    if (adderId === guild.client.user?.id) {
+      return;
+    }
+
+    const actionsTaken: string[] = [];
+    const failures: ActionFailure[] = [];
+
+    if (adderId === guild.ownerId) {
+      actionsTaken.push(
+        `Did NOT ban ${formatUserIdentity(adderId, adderUsername)}: server owner is never banned.`,
+      );
+    } else if (this.db.isTrustedEntity(guild.id, adderId, 'user')) {
+      actionsTaken.push(
+        `Did NOT ban ${formatUserIdentity(adderId, adderUsername)}: user is on the trusted-users list.`,
+      );
+    } else {
+      const botMe =
+        guild.members.me ??
+        (await runWithRetry(() => guild.members.fetchMe(), {
+          context: 'ban_adder_fetch_me',
+        }));
+      const adderMember = guild.members.cache.get(adderId) ?? null;
+
+      if (adderMember) {
+        const check = checkMemberActionability(guild, botMe, adderMember, 'ban');
+        if (check.allowed) {
+          if (this.dryRun) {
+            actionsTaken.push(
+              `[DRY RUN] WOULD BAN raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`,
+            );
+          } else {
+            try {
+              await runWithRetry(
+                () =>
+                  adderMember.ban({
+                    reason: `BRAF-RP: Added raiding bot ${formatUserIdentity(botId, botUsername)} — ${reason}`,
+                  }),
+                { context: 'ban_raiding_bot_adder', maxAttempts: 2, baseDelayMs: 120 },
+              );
+              actionsTaken.push(`BANNED raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`);
+            } catch (error) {
+              failures.push(
+                toFailure(
+                  'user',
+                  adderId,
+                  adderUsername,
+                  'ban_bot_adder',
+                  error instanceof Error ? error.message : String(error),
+                ),
+              );
+            }
+          }
+        } else {
+          failures.push(
+            toFailure(
+              'user',
+              adderId,
+              adderUsername,
+              'ban_bot_adder',
+              check.reason ?? 'Blocked by Discord hierarchy',
+            ),
+          );
+        }
+      } else if (
+        botMe.permissions.has(PermissionFlagsBits.BanMembers) &&
+        typeof guild.members.ban === 'function'
+      ) {
+        if (this.dryRun) {
+          actionsTaken.push(
+            `[DRY RUN] WOULD BAN raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`,
+          );
+        } else {
+          try {
+            await runWithRetry(
+              () =>
+                guild.members.ban(adderId, {
+                  reason: `BRAF-RP: Added raiding bot ${formatUserIdentity(botId, botUsername)} — ${reason}`,
+                }),
+              { context: 'ban_raiding_bot_adder_by_id', maxAttempts: 2, baseDelayMs: 120 },
+            );
+            actionsTaken.push(`BANNED raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`);
+          } catch (error) {
+            failures.push(
+              toFailure(
+                'user',
+                adderId,
+                adderUsername,
+                'ban_bot_adder',
+                error instanceof Error ? error.message : String(error),
+              ),
+            );
+          }
+        }
+      } else {
+        failures.push(
+          toFailure(
+            'user',
+            adderId,
+            adderUsername,
+            'ban_bot_adder',
+            'BRAF-RP lacks BanMembers permission or direct ban API unavailable.',
+          ),
+        );
+      }
+    }
+
+    await sendOwnerDmReport(guild, {
+      title: `${this.dryRun ? '[DRY RUN] ' : ''}Raiding Bot Adder`,
+      severity: 'CRITICAL',
+      description:
+        `Bot **${formatUserIdentity(botId, botUsername)}** triggered raid protection on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+        `Identified adder (from BotAdd audit log): **${formatUserIdentity(adderId, adderUsername)}**.`,
+      fields: [
+        {
+          name: 'Action Taken on Adder',
+          value: actionsTaken.join('\n') || 'Failed to ban adder (see failures)',
+          inline: false,
+        },
+        {
+          name: 'Trigger Reason',
+          value: sanitizeDiscordText(reason, 400),
+          inline: false,
+        },
+      ],
+      failures,
+    }).catch(() => undefined);
+  }
+
+  public static isEscalatedDangerousRoleMutation(oldRole: Role, newRole: Role): string | null {
     if (isAbusiveName(newRole.name)) {
       return `Abusive role rename: "${sanitizeDiscordText(newRole.name, 60)}"`;
     }
@@ -538,6 +706,14 @@ export class BotMonitorModule {
       if (!oldRole.permissions.has(bit) && newRole.permissions.has(bit)) {
         return `Escalated dangerous permission on role "${sanitizeDiscordText(newRole.name, 50)}"`;
       }
+    }
+    return null;
+  }
+
+  public static isDangerousRoleMutation(oldRole: Role, newRole: Role): string | null {
+    const escalated = BotMonitorModule.isEscalatedDangerousRoleMutation(oldRole, newRole);
+    if (escalated) {
+      return escalated;
     }
     if (oldRole.permissions.bitfield !== newRole.permissions.bitfield) {
       return `Modified permissions on role "${sanitizeDiscordText(newRole.name, 50)}"`;

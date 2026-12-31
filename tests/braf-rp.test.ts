@@ -28,6 +28,8 @@ describe('BRAF-RP SQLite Persistence & Dual-Tier Snapshots', () => {
       assert.equal(cfg.memberActionWindowSec, 60);
       assert.equal(cfg.memberModerationThreshold, 2);
       assert.equal(cfg.memberModerationWindowSec, 60);
+      assert.equal(cfg.botDestructiveThreshold, 2);
+      assert.equal(cfg.botDestructiveWindowSec, 60);
 
       const updated = db.updateGuildConfig('100000000000000001', {
         memberActionThreshold: 5,

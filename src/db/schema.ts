@@ -12,7 +12,7 @@ export function applySchema(db: Database.Database): void {
       member_action_window_sec INTEGER NOT NULL DEFAULT 60,
       member_moderation_threshold INTEGER NOT NULL DEFAULT 2,
       member_moderation_window_sec INTEGER NOT NULL DEFAULT 60,
-      bot_destructive_threshold INTEGER NOT NULL DEFAULT 3,
+      bot_destructive_threshold INTEGER NOT NULL DEFAULT 2,
       bot_destructive_window_sec INTEGER NOT NULL DEFAULT 60,
       external_app_burst_threshold INTEGER NOT NULL DEFAULT 4,
       external_app_burst_window_sec INTEGER NOT NULL DEFAULT 15,
@@ -307,6 +307,21 @@ export function applySchema(db: Database.Database): void {
     ).run(new Date().toISOString());
     db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
       migId,
+      new Date().toISOString(),
+    );
+  }
+
+  // One-time migration: lower legacy default bot_destructive_threshold from 3 to 2
+  const botMigId = '20261231_bot_destructive_threshold_2';
+  const botApplied = db
+    .prepare('SELECT 1 FROM schema_migrations WHERE id = ?')
+    .get(botMigId);
+  if (!botApplied) {
+    db.prepare(
+      'UPDATE guild_configs SET bot_destructive_threshold = 2, updated_at = ? WHERE bot_destructive_threshold = 3',
+    ).run(new Date().toISOString());
+    db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
+      botMigId,
       new Date().toISOString(),
     );
   }

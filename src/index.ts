@@ -40,18 +40,24 @@ async function main(): Promise<void> {
   };
 
   if (credentialsPresent) {
-    await connectDiscord();
-    uptimeConnector.startWatchdog({
-      getClient: () => activeClient,
-      onRecover: async () => {
-        if (!shuttingDown) {
-          await connectDiscord();
-        }
-      },
-      checkIntervalMs: 60_000,
-      staleThresholdMs: 180_000,
-      recoveryCooldownMs: 180_000,
-    });
+    try {
+      await connectDiscord();
+      uptimeConnector.startWatchdog({
+        getClient: () => activeClient,
+        onRecover: async () => {
+          if (!shuttingDown) {
+            await connectDiscord();
+          }
+        },
+        checkIntervalMs: 60_000,
+        staleThresholdMs: 180_000,
+        recoveryCooldownMs: 180_000,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      uptimeConnector.recordDisconnect(`Discord login failed: ${msg.slice(0, 160)}`);
+      throw error;
+    }
   } else {
     uptimeConnector.setGatewayStatus('standby');
     logger.warn(

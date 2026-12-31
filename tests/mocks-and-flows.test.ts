@@ -370,6 +370,14 @@ function createFakeGuildHarness(opts?: {
         const items = auditLogHandler(query);
         return { entries: new Map(items.map((item, idx) => [String(item['id'] ?? idx), item])) };
       }
+      if (query.type === undefined && auditLogQueue.length > 0) {
+        const combined: Array<Record<string, unknown>> = auditLogQueue
+          .splice(0, auditLogQueue.length)
+          .flatMap((q) => q.entries.map((item) => ({ action: q.type, ...item })));
+        return {
+          entries: new Map(combined.map((item, idx) => [String(item['id'] ?? idx), item])),
+        };
+      }
       const matchIdx = auditLogQueue.findIndex((q) => q.type === query.type);
       if (matchIdx >= 0) {
         const entry = auditLogQueue.splice(matchIdx, 1)[0]!;
@@ -1079,7 +1087,7 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
       const lockdown = new LockdownService(db, new SnapshotService(db), { dryRun: false });
       const monitor = new BotMonitorModule(db, audit, lockdown);
       const raid = async (botId: string, username: string) => {
-        for (const n of [1, 2, 3]) {
+        for (const n of [1, 2]) {
           const target = `${botId}-ch-${n}`;
           db.recordActionEvent({ guildId: gId, actorId: botId, actorUsername: username, actorIsBot: true, actionType: 'channel_delete', targetId: target, targetName: target });
           await monitor.recordAndEvaluateBotOrAdderAction({ guild: harness.guild, actorId: botId, actorUsername: username, actorIsBot: true, actionType: 'channel_delete', targetId: target, targetName: target, isDestructive: true });
@@ -1156,7 +1164,6 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
       };
 
       await emit(Events.GuildBanAdd, { guild: harness.guild, user: { id: 'v1', username: 'v1' } });
-      await emit(Events.GuildBanAdd, { guild: harness.guild, user: { id: 'v2', username: 'v2' } });
       assert.equal(harness.bans.length, 0);
       await emit(Events.GuildMemberRemove, { guild: harness.guild, id: 'v3', user: { username: 'v3' } });
 
@@ -1251,6 +1258,7 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
         isDestructive: false,
       });
 
+      await new Promise((resolve) => setImmediate(resolve));
       assert.equal(harness.bans.length, 0);
       assert.equal(harness.kicks.length, 0);
       assert.equal(harness.removedRoles.length, 0);
@@ -2429,7 +2437,7 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
         true,
       );
       assert.equal(member.roles.cache.has(role.id), false);
-      assert.ok(res.failures.some((f) => f.action === 'fetch_members'));
+      assert.equal(res.membersStripped, 1);
     } finally {
       db.close();
     }
@@ -2702,6 +2710,345 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
       assert.equal(harness.bans[0]?.userId, raider.id);
       assert.ok(ch.deletedIds.length >= 4);
       assert.ok(harness.dms.some((dm) => getEmbedText(dm).includes('S.S.P.E.C Obliterator')));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('coalesces concurrent multi-type audit log lookups into a single unfiltered REST call', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const now = Date.now();
+      let fetchCount = 0;
+
+      harness.setAuditLogHandler(() => {
+        fetchCount += 1;
+        return [
+          {
+            id: '8001',
+            action: AuditLogEvent.ChannelDelete,
+            target: { id: 'ch_1' },
+            executor: { id: 'bot_nuker', username: 'nuker', bot: true, partial: false },
+            createdTimestamp: now,
+          },
+          {
+            id: '8002',
+            action: AuditLogEvent.RoleDelete,
+            target: { id: 'r_1' },
+            executor: { id: 'bot_nuker', username: 'nuker', bot: true, partial: false },
+            createdTimestamp: now,
+          },
+          {
+            id: '8003',
+            action: AuditLogEvent.ChannelOverwriteUpdate,
+            target: { id: 'ch_2' },
+            executor: { id: 'bot_nuker', username: 'nuker', bot: true, partial: false },
+            createdTimestamp: now,
+          },
+          {
+            id: '8004',
+            action: AuditLogEvent.GuildUpdate,
+            target: { id: harness.guild.id },
+            executor: { id: 'bot_nuker', username: 'nuker', bot: true, partial: false },
+            createdTimestamp: now,
+          },
+        ];
+      });
+
+      const auditLogService = new AuditLogService(db);
+      const results = await Promise.all([
+        auditLogService.findActorForEvent({
+          guild: harness.guild,
+          action: AuditLogEvent.ChannelDelete,
+          targetId: 'ch_1',
+          preferUnfiltered: true,
+        }),
+        auditLogService.findActorForEvent({
+          guild: harness.guild,
+          action: AuditLogEvent.RoleDelete,
+          targetId: 'r_1',
+          preferUnfiltered: true,
+        }),
+        auditLogService.findActorForAnyEvent({
+          guild: harness.guild,
+          actions: [
+            AuditLogEvent.ChannelOverwriteUpdate,
+            AuditLogEvent.ChannelOverwriteCreate,
+            AuditLogEvent.ChannelOverwriteDelete,
+            AuditLogEvent.ChannelUpdate,
+          ],
+          targetId: 'ch_2',
+        }),
+        auditLogService.findActorForEvent({
+          guild: harness.guild,
+          action: AuditLogEvent.GuildUpdate,
+          targetId: harness.guild.id,
+          preferUnfiltered: true,
+        }),
+      ]);
+
+      assert.equal(fetchCount, 1);
+      for (const r of results) {
+        assert.equal(r?.executorId, 'bot_nuker');
+        assert.equal(r?.executorIsBot, true);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('registers unverified bot in monitored_bots immediately before slow advisoryLookup finishes', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const unverifiedBot = addMockMember(harness, {
+        id: 'bot_fast_nuker',
+        username: 'FastNuker',
+        bot: true,
+        verifiedBot: false,
+      });
+
+      let observedWhileLookupPending = false;
+      const auditLogService = new AuditLogService(db);
+      const snapshotService = new SnapshotService(db);
+      const lockdown = new LockdownService(db, snapshotService, { dryRun: false });
+      const botMonitor = new BotMonitorModule(db, auditLogService, lockdown, {
+        advisoryLookup: async (p) => {
+          observedWhileLookupPending =
+            db.getActiveMonitoredBotByActor(harness.guild.id, unverifiedBot.id) !== null;
+          return {
+            botId: p.botId,
+            botUsername: p.botUsername,
+            accountCreatedAt: '2026-12-30T00:00:00.000Z',
+            accountAgeDays: 1,
+            isNewBot: true,
+            discordVerifiedFlag: false,
+            inTrustedBotsList: false,
+            advisoryOnlyNotice: 'ADVISORY ONLY',
+            signals: {
+              directoryMatches: [],
+              mentionSourcesCount: 0,
+              riskKeywordsNearTarget: [],
+              pagesFetched: 0,
+              pagesBlockedOrFailed: 0,
+            },
+            sources: [],
+          };
+        },
+      });
+
+      await botMonitor.handleBotJoin(unverifiedBot as unknown as GuildMember);
+      assert.equal(observedWhileLookupPending, true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('triggers bot ban and lockdown on the 2nd destructive action and uses cache without stalling on members.fetch', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const ch = makeChannel('ch_fast_lock', 'general', [], harness.events);
+      harness.channels.set(ch.id, ch);
+      const nukerBot = addMockMember(harness, {
+        id: 'bot_two_strike',
+        username: 'TwoStrikeBot',
+        bot: true,
+        roleIds: [],
+      });
+
+      const auditLogService = new AuditLogService(db);
+      const snapshotService = new SnapshotService(db);
+      // Startup always captures an initial LIVE snapshot before a raid occurs
+      await snapshotService.captureSnapshot(harness.guild, 'LIVE');
+
+      let membersFetchCalled = 0;
+      const origFetch = harness.guild.members.fetch.bind(harness.guild.members);
+      harness.guild.members.fetch = (async (arg?: unknown) => {
+        if (!arg) membersFetchCalled += 1;
+        return origFetch(arg as string);
+      }) as typeof harness.guild.members.fetch;
+
+      const lockdown = new LockdownService(db, snapshotService, { dryRun: false });
+      const botMonitor = new BotMonitorModule(db, auditLogService, lockdown);
+
+      // Action #1 — recorded, does not lock down yet
+      db.recordActionEvent({
+        guildId: harness.guild.id,
+        actorId: nukerBot.id,
+        actorUsername: nukerBot.user.username,
+        actorIsBot: true,
+        actionType: 'channel_delete',
+        targetId: 'c_del_1',
+        targetName: 'rules',
+        auditLogId: '9001',
+      });
+      await botMonitor.recordAndEvaluateBotOrAdderAction({
+        guild: harness.guild,
+        actorId: nukerBot.id,
+        actorUsername: nukerBot.user.username,
+        actorIsBot: true,
+        actionType: 'channel_delete',
+        targetId: 'c_del_1',
+        targetName: 'rules',
+        isDestructive: true,
+      });
+      assert.equal(harness.bans.length, 0);
+
+      // Action #2 — immediately bans bot & locks down without calling full guild.members.fetch()
+      db.recordActionEvent({
+        guildId: harness.guild.id,
+        actorId: nukerBot.id,
+        actorUsername: nukerBot.user.username,
+        actorIsBot: true,
+        actionType: 'role_delete',
+        targetId: 'r_del_1',
+        targetName: 'Officer',
+        auditLogId: '9002',
+      });
+      await botMonitor.recordAndEvaluateBotOrAdderAction({
+        guild: harness.guild,
+        actorId: nukerBot.id,
+        actorUsername: nukerBot.user.username,
+        actorIsBot: true,
+        actionType: 'role_delete',
+        targetId: 'r_del_1',
+        targetName: 'Officer',
+        isDestructive: true,
+      });
+
+      assert.equal(harness.bans.length, 1);
+      assert.equal(harness.bans[0]?.userId, nukerBot.id);
+      assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
+      assert.equal(membersFetchCalled, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('after banning a raiding bot, still locks channels whose overwrites reference deleted roles, strips members, logs MALICIOUS_BOT, and DMs completion summary', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const gId = harness.guild.id;
+      const deletedRole = makeRole('r_deleted_by_bot', 'Deleted Squad', 10);
+      const survivingRole = makeRole('r_surviving', 'Trooper', 8);
+      harness.roles.set(deletedRole.id, deletedRole);
+      harness.roles.set(survivingRole.id, survivingRole);
+
+      const ch = makeChannel(
+        'ch_with_deleted_ow',
+        'ops',
+        [
+          makeOverwrite(deletedRole.id, OverwriteType.Role, PermissionFlagsBits.SendMessages, 0n),
+          makeOverwrite(survivingRole.id, OverwriteType.Role, PermissionFlagsBits.SendMessages, 0n),
+        ],
+        harness.events,
+      );
+      harness.channels.set(ch.id, ch);
+
+      // Make set() fail just like Discord API if any overwrite references a role no longer in guild.roles.cache
+      const origSet = ch.permissionOverwrites.set.bind(ch.permissionOverwrites);
+      ch.permissionOverwrites.set = async (overwrites) => {
+        for (const ow of overwrites) {
+          if (
+            ow.type === OverwriteType.Role &&
+            ow.id !== gId &&
+            !harness.roles.has(String(ow.id))
+          ) {
+            throw new Error(`Invalid Form Body: Unknown Role ${String(ow.id)}`);
+          }
+        }
+        return origSet(overwrites);
+      };
+
+      const member = addMockMember(harness, {
+        id: 'u_innocent',
+        username: 'innocent_member',
+        roleIds: [survivingRole.id],
+      });
+      const raidBot = addMockMember(harness, {
+        id: 'bot_deleter',
+        username: 'RaidBot',
+        bot: true,
+        roleIds: [],
+      });
+
+      const snapshotService = new SnapshotService(db);
+      await snapshotService.captureSnapshot(harness.guild, 'LIVE');
+
+      // Raid bot deletes the role before lockdown triggers
+      snapshotService.recordTombstone({
+        guildId: gId,
+        entityType: 'role',
+        eventType: 'delete',
+        entityId: deletedRole.id,
+        entityName: deletedRole.name,
+        state: snapshotService.serializeRole(deletedRole as unknown as Role),
+      });
+      harness.roles.delete(deletedRole.id);
+
+      const auditLogService = new AuditLogService(db);
+      const lockdown = new LockdownService(db, snapshotService, { dryRun: false });
+      const botMonitor = new BotMonitorModule(db, auditLogService, lockdown);
+
+      db.recordActionEvent({
+        guildId: gId,
+        actorId: raidBot.id,
+        actorUsername: raidBot.user.username,
+        actorIsBot: true,
+        actionType: 'role_delete',
+        targetId: deletedRole.id,
+        targetName: deletedRole.name,
+        auditLogId: '9501',
+      });
+      db.recordActionEvent({
+        guildId: gId,
+        actorId: raidBot.id,
+        actorUsername: raidBot.user.username,
+        actorIsBot: true,
+        actionType: 'channel_update',
+        targetId: ch.id,
+        targetName: ch.name,
+        auditLogId: '9502',
+      });
+
+      await botMonitor.recordAndEvaluateBotOrAdderAction({
+        guild: harness.guild,
+        actorId: raidBot.id,
+        actorUsername: raidBot.user.username,
+        actorIsBot: true,
+        actionType: 'channel_update',
+        targetId: ch.id,
+        targetName: ch.name,
+        isDestructive: true,
+      });
+
+      assert.equal(harness.bans.length, 1);
+      assert.equal(harness.bans[0]?.userId, raidBot.id);
+      assert.equal(db.getLockdownState(gId)?.phase, 'LOCKED');
+      assert.equal(
+        ch.permissionOverwrites.cache.get(gId)?.deny.has(PermissionFlagsBits.SendMessages),
+        true,
+      );
+      assert.equal(member.roles.cache.has(survivingRole.id), false);
+
+      const incidents = db.listIncidents(gId, 5);
+      const botLockIncident = incidents.find((inc) => inc.type === 'MALICIOUS_BOT');
+      assert.ok(botLockIncident !== undefined);
+
+      // Original overwrite for deletedRole must still be preserved in SQLite for /raidprotection unlock
+      const chRows = db.getLockdownChannels(gId, botLockIncident.id);
+      assert.ok(chRows[0]?.originalOverwrites.some((ow) => ow.targetId === deletedRole.id));
+
+      // Completion DM must always be sent with recovery command
+      assert.ok(
+        harness.dms.some((dm) => {
+          const text = getEmbedText(dm);
+          return text.includes('Lockdown Complete') && text.includes('/raidprotection unlock');
+        }),
+      );
     } finally {
       db.close();
     }
