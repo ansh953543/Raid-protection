@@ -290,3 +290,7 @@ BRAF-RP includes built-in resilience and zero-cost monitoring/deployment connect
 - Kicks and bans by a bot count toward the bot destructive limit (default 3 in 60s, `bot_threshold`), together with its channel and role actions.
 - This applies to moderation bots too, even trusted ones. A legitimate burst of bans gets the bot and its adder banned and locks the server, so raise `bot_threshold` if a moderation bot bans in bursts.
 - Unlock does not unban the members a raiding bot removed.
+
+### Reaction time
+- A raiding bot is counted from Discord's live audit log feed and banned on the action that crosses the limit, normally within about a second. Its adder is banned right after.
+- For an even earlier ban, lower `bot_threshold` (`1` bans on the first destructive action).

@@ -19,6 +19,24 @@ import { RaidProtectionCommandHandler } from '../commands/raidprotection.js';
 import { registerCommandsForGuild } from '../commands/deploy.js';
 import { logger } from '../utils/logger.js';
 
+const LIVE_AUDIT_ACTIONS = new Map<
+  AuditLogEvent,
+  {
+    type: Parameters<BotMonitorModule['recordAndEvaluateBotOrAdderAction']>[0]['actionType'];
+    onlyIfAbusive?: boolean;
+  }
+>([
+  [AuditLogEvent.ChannelCreate, { type: 'channel_create' }],
+  [AuditLogEvent.ChannelDelete, { type: 'channel_delete' }],
+  [AuditLogEvent.ChannelUpdate, { type: 'channel_update', onlyIfAbusive: true }],
+  [AuditLogEvent.RoleCreate, { type: 'role_create' }],
+  [AuditLogEvent.RoleDelete, { type: 'role_delete' }],
+  [AuditLogEvent.RoleUpdate, { type: 'role_update', onlyIfAbusive: true }],
+  [AuditLogEvent.GuildUpdate, { type: 'guild_update', onlyIfAbusive: true }],
+  [AuditLogEvent.MemberKick, { type: 'member_kick' }],
+  [AuditLogEvent.MemberBanAdd, { type: 'member_ban' }],
+]);
+
 export function registerDiscordEventHandlers(params: {
   client: Client;
   db: RaidDatabase;
@@ -124,6 +142,64 @@ export function registerDiscordEventHandlers(params: {
           .reply({ content: replyText, flags: MessageFlags.Ephemeral })
           .catch(() => undefined);
       }
+    }
+  });
+
+  // Fast path: Discord pushes each audit log entry with its author, so a raiding bot is
+  // counted and banned without first reading the audit log back.
+  client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
+    const { executorId, targetId } = entry;
+    if (!isAllowedGuild(guild.id) || !executorId || !targetId || executorId === client.user?.id) {
+      return;
+    }
+    try {
+      const executor =
+        client.users.cache.get(executorId) ?? (await client.users.fetch(executorId));
+
+      if (entry.action === AuditLogEvent.BotAdd) {
+        botMonitorModule.noteBotAdded(guild.id, targetId, {
+          id: executor.id,
+          username: executor.username,
+        });
+        return;
+      }
+
+      const action = LIVE_AUDIT_ACTIONS.get(entry.action);
+      if (!executor.bot || !action) {
+        return;
+      }
+      const nameChange = entry.changes.find((c) => c.key === 'name');
+      const changedName = String(nameChange?.new ?? nameChange?.old ?? '');
+      const targetName = changedName || client.users.cache.get(targetId)?.username || targetId;
+      const abusive = isAbusiveName(String(nameChange?.new ?? ''));
+      // Ordinary edits are judged by the slower handlers, which compare old and new state.
+      if (action.onlyIfAbusive && !abusive) {
+        return;
+      }
+
+      const event = {
+        actorId: executor.id,
+        actorUsername: executor.username,
+        actorIsBot: true,
+        actionType: action.type,
+        targetId,
+        targetName,
+        auditLogId: entry.id,
+      };
+      db.recordActionEvent({ guildId: guild.id, ...event });
+      await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+        guild,
+        ...event,
+        isDestructive: true,
+        abusiveReason: abusive
+          ? `Abusive name: "${sanitizeDiscordText(targetName, 60)}"`
+          : null,
+      });
+    } catch (error) {
+      logger.error(
+        { guildId: guild.id, err: error instanceof Error ? error.message : String(error) },
+        'Live audit log handler error',
+      );
     }
   });
 
