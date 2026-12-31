@@ -83,6 +83,8 @@ export class LockdownService {
     triggeredBy: { id: string; username: string };
     incidentId?: string;
     botToRemoveFirst?: GuildMember | null;
+    /** Runs right after the bot ban, before the lockdown (also when already locked). */
+    afterBotRemoved?: () => Promise<void>;
     incidentWindowStartMs?: number | null;
   }): Promise<LockdownActivationResult> {
     const { guild, reason, triggeredBy } = params;
@@ -98,6 +100,8 @@ export class LockdownService {
       const currentId = state && state.phase !== 'IDLE' ? state.incidentId : newIncidentId;
       await this.removeMaliciousBot(guild, params.botToRemoveFirst, currentId, reason, actionsTaken, failures);
     }
+
+    await params.afterBotRemoved?.();
 
     const existingState = this.db.getLockdownState(guild.id);
     const isLocked = existingState !== null && existingState.phase !== 'IDLE';
@@ -1168,6 +1172,19 @@ export class LockdownService {
                 newId: created.id,
               });
               rolesRecreated += 1;
+              // Put the role back where it was in the hierarchy.
+              if (fRole.position < botTopPos && typeof created.setPosition === 'function') {
+                try {
+                  await runWithRetry(() => created.setPosition(fRole.position), {
+                    context: `position_role_${created.id}`,
+                  });
+                } catch (error) {
+                  failures.push(
+                    toFailure('role', created.id, fRole.name, 'restore_role_position',
+                      error instanceof Error ? error.message : String(error)),
+                  );
+                }
+              }
             } catch (error) {
               failures.push(
                 toFailure(
@@ -1361,6 +1378,32 @@ export class LockdownService {
         }
       }
 
+      // Server settings that point at a channel, after deleted channels have new IDs
+      if (frozen && typeof guild.edit === 'function') {
+        const channelSettings = [
+          ['afkChannel', guild.afkChannelId, frozen.settings.afkChannelId],
+          ['systemChannel', guild.systemChannelId, frozen.settings.systemChannelId],
+          ['rulesChannel', guild.rulesChannelId, frozen.settings.rulesChannelId],
+          ['publicUpdatesChannel', guild.publicUpdatesChannelId, frozen.settings.publicUpdatesChannelId],
+        ] as const;
+        for (const [key, current, saved] of channelSettings) {
+          const wanted = saved ? (channelIdMap.get(saved) ?? saved) : null;
+          if (current === wanted) continue;
+          try {
+            await runWithRetry(
+              () => guild.edit({ [key]: wanted, reason: `BRAF-RP Exact Restore (${incidentId})` }),
+              { context: `restore_${key}` },
+            );
+            guildSettingsReverted = true;
+          } catch (error) {
+            failures.push(
+              toFailure('guild', guild.id, guild.name, `revert_${key}`,
+                error instanceof Error ? error.message : String(error)),
+            );
+          }
+        }
+      }
+
       // 4. Restore & verify exact overwrites and revert edits (renames/topics/parent) on existing channels
       const frozenChannelById = new Map(
         (frozen?.channels ?? []).map((c) => [c.channelId, c]),
@@ -1384,8 +1427,20 @@ export class LockdownService {
           if (fCh && typeof channel.edit === 'function') {
             const editPatch: GuildChannelEditOptions = {};
             if (channel.name !== fCh.name) editPatch.name = fCh.name;
-            if ('topic' in channel && fCh.topic !== null && channel.topic !== fCh.topic) {
-              editPatch.topic = fCh.topic;
+            if ('topic' in channel && (channel.topic ?? '') !== (fCh.topic ?? '')) {
+              editPatch.topic = fCh.topic ?? '';
+            }
+            if ('nsfw' in channel && channel.nsfw !== fCh.nsfw) {
+              editPatch.nsfw = fCh.nsfw;
+            }
+            if ('rateLimitPerUser' in channel && (channel.rateLimitPerUser ?? 0) !== fCh.rateLimitPerUser) {
+              editPatch.rateLimitPerUser = fCh.rateLimitPerUser;
+            }
+            if (fCh.bitrate !== null && 'bitrate' in channel && channel.bitrate !== fCh.bitrate) {
+              editPatch.bitrate = fCh.bitrate;
+            }
+            if (fCh.userLimit !== null && 'userLimit' in channel && channel.userLimit !== fCh.userLimit) {
+              editPatch.userLimit = fCh.userLimit;
             }
             if (fCh.parentId && fCh.type !== ChannelType.GuildCategory) {
               const remappedParent = channelIdMap.get(fCh.parentId) ?? fCh.parentId;

@@ -38,7 +38,8 @@ export function formatUserIdentity(userId: string, username: string): string {
 }
 
 export function isAbusiveName(name: string): boolean {
-  const normalized = name.trim();
+  // Discord turns spaces in text channel names into hyphens ("fucked-by-x").
+  const normalized = name.replace(/[-_.|]+/g, ' ').trim();
   if (normalized.length === 0) {
     return false;
   }

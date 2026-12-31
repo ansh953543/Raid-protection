@@ -25,6 +25,7 @@ import {
   type RawHttpsRequestFn,
   type SearchProvider,
 } from '../src/services/advisoryLookup.js';
+import { isAbusiveName } from '../src/services/safetyChecks.js';
 import { AuditLogService } from '../src/services/auditLogService.js';
 import { LockdownService } from '../src/services/lockdownService.js';
 import { SnapshotService } from '../src/services/snapshotService.js';
@@ -1093,6 +1094,43 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
     } finally {
       db.close();
     }
+  });
+
+  it('bans the user who added a raiding bot, but not trusted adders', async () => {
+    for (const trusted of [false, true]) {
+      const db = new RaidDatabase(':memory:');
+      try {
+        const harness = createFakeGuildHarness();
+        const gId = harness.guild.id;
+        const adder = addMockMember(harness, { id: 'u_adder', username: 'adder' });
+        const bot = addMockMember(harness, { id: 'u_raid_bot', username: 'raid_bot', bot: true });
+        if (trusted) {
+          db.addTrustedEntity({ guildId: gId, entityId: adder.id, entityType: 'user', label: 'a', addedById: harness.guild.ownerId, addedByUsername: 'king_owner' });
+        }
+        harness.setAuditLogHandler((q) =>
+          q.type === AuditLogEvent.BotAdd
+            ? [{ id: '999000222', target: { id: bot.id }, executor: { id: adder.id, username: 'adder', bot: false, partial: false }, createdTimestamp: Date.now() - 86_400_000 }]
+            : [],
+        );
+        const lockdown = new LockdownService(db, new SnapshotService(db), { dryRun: false });
+        const monitor = new BotMonitorModule(db, new AuditLogService(db), lockdown, { dryRun: false });
+        const raid = () =>
+          monitor.recordAndEvaluateBotOrAdderAction({ guild: harness.guild, actorId: bot.id, actorUsername: 'raid_bot', actorIsBot: true, actionType: 'channel_create', targetId: 'c1', targetName: 'fucked-by-raiders', isDestructive: true, abusiveReason: 'Abusive channel' });
+
+        await raid();
+        await raid();
+
+        assert.deepEqual(harness.bans.map((b) => b.userId), trusted ? [bot.id, bot.id] : [bot.id, adder.id, bot.id]);
+        assert.equal(harness.dms.filter((d) => getEmbedText(d).includes('Raiding Bot Adder')).length, 1);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it('treats hyphenated channel names as abusive', () => {
+    assert.equal(isAbusiveName('fucked-by-raiders'), true);
+    assert.equal(isAbusiveName('general-chat'), false);
   });
 
   it('monitors both unverified bot and adder closely and reports to owner without auto-punishing adder', async () => {
