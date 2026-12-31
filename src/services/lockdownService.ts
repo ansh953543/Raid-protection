@@ -84,7 +84,7 @@ export class LockdownService {
     incidentId?: string;
     botToRemoveFirst?: GuildMember | null;
     /** Runs right after the bot ban, before the lockdown (also when already locked). */
-    afterBotRemoved?: () => Promise<void>;
+    afterBotRemoved?: (banned: boolean) => Promise<void>;
     incidentWindowStartMs?: number | null;
   }): Promise<LockdownActivationResult> {
     const { guild, reason, triggeredBy } = params;
@@ -95,13 +95,14 @@ export class LockdownService {
     const failures: ActionFailure[] = [];
     const actionsTaken: string[] = [];
 
+    let botBanned = false;
     if (params.botToRemoveFirst) {
       const state = this.db.getLockdownState(guild.id);
       const currentId = state && state.phase !== 'IDLE' ? state.incidentId : newIncidentId;
-      await this.removeMaliciousBot(guild, params.botToRemoveFirst, currentId, reason, actionsTaken, failures);
+      botBanned = await this.removeMaliciousBot(guild, params.botToRemoveFirst, currentId, reason, actionsTaken, failures);
     }
 
-    await params.afterBotRemoved?.();
+    await params.afterBotRemoved?.(botBanned);
 
     const existingState = this.db.getLockdownState(guild.id);
     const isLocked = existingState !== null && existingState.phase !== 'IDLE';
@@ -415,7 +416,7 @@ export class LockdownService {
     reason: string,
     actionsTaken: string[],
     failures: ActionFailure[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const identity = formatUserIdentity(botTarget.id, botTarget.user.username);
     const fail = (why: string): void => {
       failures.push(toFailure('bot', botTarget.id, botTarget.user.username, 'ban_malicious_bot', why));
@@ -429,11 +430,11 @@ export class LockdownService {
       const banCheck = checkMemberActionability(guild, botMember, botTarget, 'ban');
       if (!banCheck.allowed) {
         fail(banCheck.reason ?? 'Blocked by Discord hierarchy');
-        return;
+        return false;
       }
       if (this.dryRun) {
         actionsTaken.push(`[DRY RUN] WOULD BAN malicious bot ${identity}`);
-        return;
+        return false;
       }
       await runWithRetry(
         () => botTarget.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
@@ -441,8 +442,10 @@ export class LockdownService {
       );
       actionsTaken.push(`Banned malicious bot ${identity}`);
       logger.info({ guildId: guild.id, incidentId, bot: identity }, 'Banned malicious bot');
+      return true;
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error));
+      return false;
     }
   }
 

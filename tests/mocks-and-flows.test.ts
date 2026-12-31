@@ -1123,7 +1123,7 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
         await raid();
         await raid();
 
-        assert.deepEqual(harness.bans.map((b) => b.userId), trusted ? [bot.id, bot.id] : [bot.id, adder.id, bot.id]);
+        assert.deepEqual(harness.bans.map((b) => b.userId), trusted ? [bot.id] : [bot.id, adder.id]);
         assert.equal(harness.dms.filter((d) => getEmbedText(d).includes('Raiding Bot Adder')).length, 1);
       } finally {
         db.close();
@@ -1162,6 +1162,51 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
 
       assert.equal(harness.bans[0]?.userId, bot.id);
       assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
+    } finally {
+      snapshotService.cancelScheduledLiveRefresh('100000000000000001');
+      db.close();
+    }
+  });
+
+  it('bans a raiding bot from live audit entries without reading the audit log back', async () => {
+    const db = new RaidDatabase(':memory:');
+    const snapshotService = new SnapshotService(db);
+    try {
+      const harness = createFakeGuildHarness();
+      const bot = addMockMember(harness, { id: 'u_fast_bot', username: 'fast_bot', bot: true });
+      const adder = addMockMember(harness, { id: 'u_fast_adder', username: 'fast_adder' });
+      const users = new Map([
+        [bot.id, { id: bot.id, username: 'fast_bot', bot: true }],
+        [adder.id, { id: adder.id, username: 'fast_adder', bot: false }],
+      ]);
+      const client = Object.assign(new EventEmitter(), { user: harness.client.user, users: { cache: users } });
+      (harness.guild as unknown as { client: unknown }).client = client;
+      let auditReads = 0;
+      harness.setAuditLogHandler(() => {
+        auditReads += 1;
+        return [];
+      });
+      registerDiscordEventHandlers({
+        client: client as unknown as Client,
+        db,
+        snapshotService,
+        auditLogService: new AuditLogService(db),
+        lockdownService: new LockdownService(db, snapshotService, { dryRun: false }),
+      });
+      const emit = async (id: string, action: AuditLogEvent, executorId: string, targetId: string) => {
+        const entry = { id, action, executorId, targetId, changes: [{ key: 'name', old: 'general' }] };
+        await Promise.all(client.listeners(Events.GuildAuditLogEntryCreate).map((l) => l(entry, harness.guild)));
+      };
+
+      await emit('1', AuditLogEvent.BotAdd, adder.id, bot.id);
+      await emit('2', AuditLogEvent.ChannelDelete, bot.id, 'c1');
+      await emit('2', AuditLogEvent.ChannelDelete, bot.id, 'c1');
+      await emit('3', AuditLogEvent.ChannelDelete, bot.id, 'c2');
+      assert.equal(harness.bans.length, 0);
+      await emit('4', AuditLogEvent.ChannelDelete, bot.id, 'c3');
+
+      assert.deepEqual(harness.bans.map((b) => b.userId), [bot.id, adder.id]);
+      assert.equal(auditReads, 0);
     } finally {
       snapshotService.cancelScheduledLiveRefresh('100000000000000001');
       db.close();

@@ -31,12 +31,17 @@ export interface BotMonitorModuleOptions {
 
 // Stops the queued events of one raid from banning and reporting the same adder repeatedly.
 const ADDER_BAN_DEDUPE_MS = 60_000;
+// Late events from a bot that is already banned are ignored for this long.
+const REMOVED_BOT_QUIET_MS = 60_000;
 
 export class BotMonitorModule {
   private readonly activeTriggers = new Set<string>();
   private readonly advisoryLookup: typeof runAdvisoryBotLookup;
   private readonly dryRun: boolean;
   private readonly handledAdders = new Map<string, number>();
+  private readonly handledActions = new Set<string>();
+  private readonly removedBots = new Map<string, number>();
+  private readonly seenAdders = new Map<string, { id: string; username: string }>();
 
   constructor(
     private readonly db: RaidDatabase,
@@ -48,6 +53,12 @@ export class BotMonitorModule {
     this.dryRun = options.dryRun ?? env.DRY_RUN;
   }
 
+  /** Called as soon as Discord reports who added a bot, so no lookup is needed during a raid. */
+  public noteBotAdded(guildId: string, botId: string, adder: { id: string; username: string }): void {
+    this.seenAdders.set(`${guildId}:${botId}`, adder);
+    this.removedBots.delete(`${guildId}:${botId}`);
+  }
+
   public async handleBotJoin(member: GuildMember): Promise<void> {
     if (!member.user.bot) {
       return;
@@ -56,6 +67,7 @@ export class BotMonitorModule {
     const guild = member.guild;
     const botId = member.id;
     const botUsername = member.user.username;
+    this.removedBots.delete(`${guild.id}:${botId}`);
 
     // Fetch user flags to accurately check VerifiedBot
     const fetchedUser = await member.user.fetch(true).catch(() => member.user);
@@ -294,6 +306,21 @@ export class BotMonitorModule {
       return;
     }
 
+    if (Date.now() - (this.removedBots.get(`${guild.id}:${actorId}`) ?? 0) < REMOVED_BOT_QUIET_MS) {
+      return;
+    }
+    // The same action arrives twice: from the live audit log and from its channel/role/member event.
+    if (params.auditLogId) {
+      const key = `${guild.id}:${params.auditLogId}`;
+      if (this.handledActions.has(key)) {
+        return;
+      }
+      this.handledActions.add(key);
+      if (this.handledActions.size > 5000) {
+        this.handledActions.delete(this.handledActions.values().next().value!);
+      }
+    }
+
     const config = this.db.getGuildConfig(guild.id);
     const monitored = this.db.getActiveMonitoredBotByActor(guild.id, actorId);
 
@@ -398,7 +425,10 @@ export class BotMonitorModule {
         triggeredBy: { id: actorId, username: actorUsername },
         botToRemoveFirst: botMember,
         incidentWindowStartMs: earliestActionMs,
-        afterBotRemoved: async () => {
+        afterBotRemoved: async (banned) => {
+          if (banned) {
+            this.removedBots.set(triggerKey, Date.now());
+          }
           try {
             ({ report: adderReport } = await this.banBotAdder(guild, actorId, actorUsername, reason));
           } catch (error) {
@@ -419,6 +449,10 @@ export class BotMonitorModule {
     guild: Guild,
     botId: string,
   ): Promise<{ id: string; username: string } | null> {
+    const seen = this.seenAdders.get(`${guild.id}:${botId}`);
+    if (seen) {
+      return seen;
+    }
     const entry = await this.auditLogService.findActorForEvent({
       guild,
       action: AuditLogEvent.BotAdd,
