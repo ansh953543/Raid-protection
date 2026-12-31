@@ -87,34 +87,44 @@ export class LockdownService {
   }): Promise<LockdownActivationResult> {
     const { guild, reason, triggeredBy } = params;
 
-    if (this.activeGuildLocks.has(guild.id)) {
-      const existing = this.db.getLockdownState(guild.id);
-      return {
-        incidentId: existing?.incidentId ?? params.incidentId ?? 'in-progress',
-        alreadyActive: true,
-        channelsLocked: 0,
-        membersStripped: 0,
-        failures: [],
-        skippedUnremovableRolesCount: 0,
-      };
+    // Step 1: remove a malicious bot FIRST, before any lockdown state check. A server that is
+    // already locked down (or mid-lockdown) must still ban a bot that is raiding it.
+    const newIncidentId = params.incidentId ?? `LD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const failures: ActionFailure[] = [];
+    const actionsTaken: string[] = [];
+
+    if (params.botToRemoveFirst) {
+      const state = this.db.getLockdownState(guild.id);
+      const currentId = state && state.phase !== 'IDLE' ? state.incidentId : newIncidentId;
+      await this.removeMaliciousBot(guild, params.botToRemoveFirst, currentId, reason, actionsTaken, failures);
     }
 
     const existingState = this.db.getLockdownState(guild.id);
-    if (existingState && existingState.phase !== 'IDLE') {
+    const isLocked = existingState !== null && existingState.phase !== 'IDLE';
+    if (this.activeGuildLocks.has(guild.id) || isLocked) {
+      const activeId = existingState?.incidentId ?? params.incidentId ?? 'in-progress';
+      if (params.botToRemoveFirst) {
+        await sendOwnerDmReport(guild, {
+          title: `Raiding Bot During Active Lockdown [${activeId}]`,
+          severity: 'CRITICAL',
+          description:
+            `${reason}\n${actionsTaken.join('\n') || 'The bot could NOT be banned. Remove it by hand (see failures).'}\n` +
+            'The server is still in lockdown. Run `/raidprotection unlock` when it is safe.',
+          failures,
+        });
+      }
       return {
-        incidentId: existingState.incidentId,
+        incidentId: activeId,
         alreadyActive: true,
         channelsLocked: 0,
         membersStripped: 0,
-        failures: [],
+        failures,
         skippedUnremovableRolesCount: 0,
       };
     }
 
     this.activeGuildLocks.add(guild.id);
-    const incidentId = params.incidentId ?? `LD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const failures: ActionFailure[] = [];
-    const actionsTaken: string[] = [];
+    const incidentId = newIncidentId;
 
     try {
       // Stop any debounced live snapshot refresh so it cannot race Opcode 8 member fetch during lockdown
@@ -123,49 +133,6 @@ export class LockdownService {
       const botMember = await runWithRetry(() => guild.members.fetchMe(), {
         context: 'lockdown_fetch_me',
       });
-
-      // Step 1: If triggered by a malicious bot, remove the malicious bot first
-      if (params.botToRemoveFirst) {
-        const botTarget = params.botToRemoveFirst;
-        const banCheck = checkMemberActionability(guild, botMember, botTarget, 'ban');
-        if (banCheck.allowed) {
-          if (this.dryRun) {
-            actionsTaken.push(
-              `[DRY RUN] WOULD BAN malicious bot ${formatUserIdentity(botTarget.id, botTarget.user.username)}`,
-            );
-          } else {
-            try {
-              await runWithRetry(
-                () => botTarget.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
-                { context: 'lockdown_ban_malicious_bot' },
-              );
-              actionsTaken.push(
-                `Banned malicious bot ${formatUserIdentity(botTarget.id, botTarget.user.username)}`,
-              );
-            } catch (error) {
-              failures.push(
-                toFailure(
-                  'bot',
-                  botTarget.id,
-                  botTarget.user.username,
-                  'ban_malicious_bot',
-                  error instanceof Error ? error.message : String(error),
-                ),
-              );
-            }
-          }
-        } else {
-          failures.push(
-            toFailure(
-              'bot',
-              botTarget.id,
-              botTarget.user.username,
-              'ban_malicious_bot',
-              banCheck.reason ?? 'Blocked by Discord hierarchy',
-            ),
-          );
-        }
-      }
 
       // Step 2: DM the owner immediately
       await sendOwnerDmReport(guild, {
@@ -434,6 +401,44 @@ export class LockdownService {
       throw error;
     } finally {
       this.activeGuildLocks.delete(guild.id);
+    }
+  }
+
+  private async removeMaliciousBot(
+    guild: Guild,
+    botTarget: GuildMember,
+    incidentId: string,
+    reason: string,
+    actionsTaken: string[],
+    failures: ActionFailure[],
+  ): Promise<void> {
+    const identity = formatUserIdentity(botTarget.id, botTarget.user.username);
+    const fail = (why: string): void => {
+      failures.push(toFailure('bot', botTarget.id, botTarget.user.username, 'ban_malicious_bot', why));
+      logger.error({ guildId: guild.id, incidentId, bot: identity, err: why }, 'Failed to ban malicious bot');
+    };
+
+    try {
+      const botMember = await runWithRetry(() => guild.members.fetchMe(), {
+        context: 'lockdown_fetch_me',
+      });
+      const banCheck = checkMemberActionability(guild, botMember, botTarget, 'ban');
+      if (!banCheck.allowed) {
+        fail(banCheck.reason ?? 'Blocked by Discord hierarchy');
+        return;
+      }
+      if (this.dryRun) {
+        actionsTaken.push(`[DRY RUN] WOULD BAN malicious bot ${identity}`);
+        return;
+      }
+      await runWithRetry(
+        () => botTarget.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
+        { context: 'lockdown_ban_malicious_bot' },
+      );
+      actionsTaken.push(`Banned malicious bot ${identity}`);
+      logger.info({ guildId: guild.id, incidentId, bot: identity }, 'Banned malicious bot');
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
     }
   }
 

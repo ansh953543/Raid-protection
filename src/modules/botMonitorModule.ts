@@ -124,12 +124,18 @@ export class BotMonitorModule {
       createdAt: new Date().toISOString(),
     });
 
+    const lockState = this.db.getLockdownState(guild.id);
+    const lockdownWarning =
+      lockState && lockState.phase !== 'IDLE'
+        ? `\n**The server is still in lockdown (${lockState.incidentId}).** Run \`/raidprotection unlock\` before testing or resuming normal use.`
+        : '';
+
     await sendOwnerDmReport(guild, {
       title: `${!isVerified && !isTrusted ? 'ALERT: Unverified' : 'Notice:'} Bot Joined [${incidentId}]`,
       severity: !isVerified && !isTrusted ? 'HIGH' : 'INFO',
       description:
         `A bot was added to **${sanitizeDiscordText(guild.name, 80)}**.\n` +
-        `${lookup.advisoryOnlyNotice}`,
+        `${lookup.advisoryOnlyNotice}${lockdownWarning}`,
       fields: [
         {
           name: 'Bot Identity',
@@ -277,6 +283,9 @@ export class BotMonitorModule {
     const config = this.db.getGuildConfig(guild.id);
     const monitored = this.db.getActiveMonitoredBotByActor(guild.id, actorId);
 
+    // Sent without waiting, so a slow or rate-limited DM never delays the ban below.
+    let monitoringReport: Promise<unknown> = Promise.resolve();
+
     // 1. If actor is a monitored unverified bot OR its adder, send detailed monitoring report to owner
     if (monitored) {
       const roleLabel = actorId === monitored.botId ? 'Unverified Bot' : 'Bot Adder';
@@ -291,7 +300,7 @@ export class BotMonitorModule {
         'Monitored bot/adder activity recorded',
       );
 
-      await sendOwnerDmReport(guild, {
+      monitoringReport = sendOwnerDmReport(guild, {
         title: `Monitored ${roleLabel} Activity`,
         severity: params.isDestructive || params.abusiveReason ? 'HIGH' : 'INFO',
         description:
@@ -306,6 +315,26 @@ export class BotMonitorModule {
         ],
       });
     }
+
+    try {
+      await this.enforceBotLimit(params, config);
+    } finally {
+      await monitoringReport;
+    }
+  }
+
+  private async enforceBotLimit(
+    params: {
+      guild: Guild;
+      actorId: string;
+      actorUsername: string;
+      actorIsBot: boolean;
+      isDestructive: boolean;
+      abusiveReason?: string | null;
+    },
+    config: ReturnType<RaidDatabase['getGuildConfig']>,
+  ): Promise<void> {
+    const { guild, actorId, actorUsername, actorIsBot } = params;
 
     // 2. Enforce destructive-action limit for ALL bots (even verified and trusted bots!)
     if (!actorIsBot) {

@@ -1064,6 +1064,37 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
     }
   });
 
+  it('bans a raiding bot even when the server is already in lockdown', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const gId = harness.guild.id;
+      const first = addMockMember(harness, { id: 'u_first_bot', username: 'first_bot', bot: true });
+      const second = addMockMember(harness, { id: 'u_second_bot', username: 'second_bot', bot: true });
+      const audit = new AuditLogService(db);
+      const lockdown = new LockdownService(db, new SnapshotService(db), { dryRun: false });
+      const monitor = new BotMonitorModule(db, audit, lockdown);
+      const raid = async (botId: string, username: string) => {
+        for (const n of [1, 2, 3]) {
+          const target = `${botId}-ch-${n}`;
+          db.recordActionEvent({ guildId: gId, actorId: botId, actorUsername: username, actorIsBot: true, actionType: 'channel_delete', targetId: target, targetName: target });
+          await monitor.recordAndEvaluateBotOrAdderAction({ guild: harness.guild, actorId: botId, actorUsername: username, actorIsBot: true, actionType: 'channel_delete', targetId: target, targetName: target, isDestructive: true });
+        }
+      };
+
+      await raid(first.id, 'first_bot');
+      assert.equal(db.getLockdownState(gId)?.phase, 'LOCKED');
+      const incidentId = db.getLockdownState(gId)?.incidentId;
+
+      await raid(second.id, 'second_bot');
+      assert.deepEqual(harness.bans.map((b) => b.userId), [first.id, second.id]);
+      assert.equal(db.getLockdownState(gId)?.incidentId, incidentId);
+      assert.match(getEmbedText(harness.dms.at(-1)!), /Raiding Bot During Active Lockdown/);
+    } finally {
+      db.close();
+    }
+  });
+
   it('monitors both unverified bot and adder closely and reports to owner without auto-punishing adder', async () => {
     const db = new RaidDatabase(':memory:');
     try {
