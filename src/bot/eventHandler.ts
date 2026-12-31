@@ -437,6 +437,17 @@ export function registerDiscordEventHandlers(params: {
         targetName: channel.name,
         structuralDamageOccurred: true,
       });
+      await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+        guild,
+        actorId: actor.executorId,
+        actorUsername: actor.executorUsername,
+        actorIsBot: false,
+        actionType: 'channel_delete',
+        targetId: channel.id,
+        targetName: channel.name,
+        auditLogId: actor.auditLogId,
+        isDestructive: true,
+      });
     }
   });
 
@@ -718,6 +729,17 @@ export function registerDiscordEventHandlers(params: {
         targetName: role.name,
         structuralDamageOccurred: true,
       });
+      await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+        guild,
+        actorId: actor.executorId,
+        actorUsername: actor.executorUsername,
+        actorIsBot: false,
+        actionType: 'role_delete',
+        targetId: role.id,
+        targetName: role.name,
+        auditLogId: actor.auditLogId,
+        isDestructive: true,
+      });
     }
   });
 
@@ -798,6 +820,17 @@ export function registerDiscordEventHandlers(params: {
         structuralDamageOccurred: Boolean(
           mutationReason || nameChanged || oldRole.permissions.bitfield !== newRole.permissions.bitfield,
         ),
+      });
+      await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+        guild,
+        actorId: actor.executorId,
+        actorUsername: actor.executorUsername,
+        actorIsBot: false,
+        actionType: 'role_update',
+        targetId: newRole.id,
+        targetName: newRole.name,
+        auditLogId: actor.auditLogId,
+        isDestructive: true,
       });
     }
   });
@@ -886,6 +919,17 @@ export function registerDiscordEventHandlers(params: {
         targetId: newGuild.id,
         targetName: newGuild.name,
         structuralDamageOccurred: true,
+      });
+      await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+        guild: newGuild,
+        actorId: actor.executorId,
+        actorUsername: actor.executorUsername,
+        actorIsBot: false,
+        actionType: 'guild_update',
+        targetId: newGuild.id,
+        targetName: newGuild.name,
+        auditLogId: actor.auditLogId,
+        isDestructive: true,
       });
     }
   });

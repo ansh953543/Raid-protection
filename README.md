@@ -75,6 +75,7 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - Results are **advisory only** and never auto-trust a bot. If no provider is configured or every source fails, BRAF-RP still DMs the owner and applies full unverified-bot monitoring.
    - For unverified/untrusted bots: monitors **both the bot and the member who added it** closely and reports to the owner by DM without auto-stripping or banning the adder unless the adder triggers destructive limits.
    - **Trusted and verified bots are STILL subject to the destructive-action limit.** Trust only reduces routine monitoring verbosity.
+   - A lockdown stays active (across restarts too) until the owner runs `/raidprotection unlock`. A bot that raids during an active lockdown is still banned.
    - On destructive activity (deletes, mass-creates, role permission escalation, server rename, abusive names like `"fucked by ..."`):
      1. Remove the malicious bot.
      2. DM the owner immediately.
@@ -118,7 +119,7 @@ Honest Discord platform limits enforced and reported by BRAF-RP:
    - `BRAVE_SEARCH_API_KEY` — Enables Brave Search API for whole-internet bot advisory lookups.
    - `GOOGLE_CSE_API_KEY` and `GOOGLE_CSE_ID` — Enables Google Programmable Search for whole-internet bot advisory lookups (both must be set).
    - `TOPGG_API_TOKEN` — Optional token for direct Top.gg API queries.
-   - `DATABASE_PATH` — SQLite file path (default `./data/braf-rp.sqlite`).
+   - `SQLITE_DB_PATH` — SQLite file path (default `./data/braf-rp.sqlite`).
    - `PORT` — Health endpoint port (default `3000`; `/health` reports `dryRun` status without leaking secrets).
 3. **Register slash commands to your TEST server**:
    ```bash
