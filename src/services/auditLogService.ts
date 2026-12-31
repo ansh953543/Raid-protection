@@ -75,6 +75,10 @@ export class AuditLogService {
     return true;
   }
 
+  public hasProcessedEntry(guildId: string, entryId: string): boolean {
+    return this.processedEntryIds.has(`${guildId}:${entryId}`);
+  }
+
   public isEntryNewerThanCursor(guildId: string, entryId: string): boolean {
     const key = `${guildId}:${entryId}`;
     if (this.processedEntryIds.has(key)) {
@@ -85,6 +89,64 @@ export class AuditLogService {
       return true;
     }
     return BigInt(entryId) > BigInt(cursor);
+  }
+
+  /**
+   * Synchronously records a live GuildAuditLogEntryCreate gateway event into cache
+   * with zero REST round-trips so raid handlers identify the actor in <1ms.
+   */
+  public recordGatewayAuditEntry(
+    guild: Guild,
+    entry: GuildAuditLogsEntry,
+  ): AuditActorResolution | null {
+    const executorId = entry.executor?.id ?? entry.executorId ?? null;
+    if (!executorId) {
+      return null;
+    }
+
+    const cachedMember = guild.members.cache.get(executorId);
+    const cachedUser = guild.client.users.cache.get(executorId);
+    const executorObj =
+      entry.executor && !entry.executor.partial
+        ? entry.executor
+        : cachedMember?.user ?? (cachedUser && !cachedUser.partial ? cachedUser : null);
+
+    // Do not guess executorIsBot when the user object isn't cached yet
+    if (!executorObj) {
+      return null;
+    }
+
+    const now = Date.now();
+    const entryAction = typeof entry.action === 'number' ? entry.action : null;
+    const cachedItem: CachedAuditEntry = {
+      action: entryAction,
+      entryId: entry.id,
+      targetId: this.extractTargetId(entry),
+      executorId: executorObj.id,
+      executorUsername: executorObj.username,
+      executorIsBot: Boolean(executorObj.bot),
+      reason: entry.reason ?? null,
+      createdTimestamp: entry.createdTimestamp ?? now,
+      cachedAt: now,
+    };
+
+    const existing = (this.cachedEntries.get(guild.id) ?? []).filter(
+      (item) => now - item.cachedAt <= AUDIT_CACHE_TTL_MS && item.entryId !== entry.id,
+    );
+    existing.push(cachedItem);
+    const trimmed =
+      existing.length > AUDIT_CACHE_MAX_PER_GUILD
+        ? existing.slice(existing.length - AUDIT_CACHE_MAX_PER_GUILD)
+        : existing;
+    this.cachedEntries.set(guild.id, trimmed);
+
+    return {
+      auditLogId: cachedItem.entryId,
+      executorId: cachedItem.executorId,
+      executorUsername: cachedItem.executorUsername,
+      executorIsBot: cachedItem.executorIsBot,
+      reason: cachedItem.reason,
+    };
   }
 
   private lookupCachedActor(params: {
@@ -247,7 +309,7 @@ export class AuditLogService {
   }): Promise<AuditActorResolution | null> {
     const maxAgeMs = params.maxAgeMs ?? 20_000;
     const retryAttempts = params.retryAttempts ?? 3;
-    const retryDelayMs = params.retryDelayMs ?? 120;
+    const retryDelayMs = params.retryDelayMs ?? 60;
 
     // 0ms fast path: check entries already fetched for concurrent raid events
     const immediateHit = this.lookupCachedActor({
@@ -307,7 +369,7 @@ export class AuditLogService {
   }): Promise<AuditActorResolution | null> {
     const maxAgeMs = params.maxAgeMs ?? 25_000;
     const retryAttempts = params.retryAttempts ?? 4;
-    const retryDelayMs = params.retryDelayMs ?? 120;
+    const retryDelayMs = params.retryDelayMs ?? 60;
 
     // 0ms fast path: check shared guild cache across all candidate action types
     const immediateHit = this.lookupCachedActor({

@@ -129,7 +129,7 @@ export class MemberRaidModule {
     await sendOwnerDmReport(guild, {
       title: `${this.dryRun ? '[DRY RUN] ' : ''}Kicked Raider Rejoined — ${this.dryRun ? 'Would Ban' : 'Banned'} [${incidentId}]`,
       severity: 'CRITICAL',
-      description: `${this.dryRun ? 'DRY RUN MODE — No actions were executed.\n' : ''}Previously kicked raider **${formatUserIdentity(userId, username)}** rejoined **${guild.name}**.`,
+      description: `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions were executed.\n' : ''}A previously removed raider, **${formatUserIdentity(userId, username)}**, rejoined **${guild.name}**.`,
       fields: [
         {
           name: 'Original Kick Reason & Time',
@@ -301,7 +301,7 @@ export class MemberRaidModule {
       await sendOwnerDmReport(guild, {
         title: `${this.dryRun ? '[DRY RUN] ' : ''}Mass Kick/Ban Raid Detected [${incidentId}]`,
         severity: 'CRITICAL',
-        description: `${this.dryRun ? 'DRY RUN MODE — No actions were executed.\n' : ''}Detected mass kick/ban activity by **${formatUserIdentity(actorId, actorUsername)}** in **${guild.name}**.`,
+        description: `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions were executed.\n' : ''}Mass kick/ban activity was detected from **${formatUserIdentity(actorId, actorUsername)}** in **${guild.name}**.`,
         fields: [
           {
             name: this.dryRun ? 'Trigger & Actions It WOULD Take' : 'Trigger & Actions Taken',
@@ -499,7 +499,7 @@ export class MemberRaidModule {
       const dmPromise = sendOwnerDmReport(guild, {
         title: `${this.dryRun ? '[DRY RUN] ' : ''}Member Raid Action Taken [${incidentId}]`,
         severity: 'CRITICAL',
-        description: `${this.dryRun ? 'DRY RUN MODE — No actions were executed.\n' : ''}Detected destructive member activity by **${formatUserIdentity(actorId, actorUsername)}** in **${guild.name}**.`,
+        description: `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions were executed.\n' : ''}Destructive member activity was detected from **${formatUserIdentity(actorId, actorUsername)}** in **${guild.name}**.`,
         fields: [
           {
             name: this.dryRun ? 'Trigger & Actions It WOULD Take' : 'Trigger & Actions Taken',

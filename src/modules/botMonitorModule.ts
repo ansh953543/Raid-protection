@@ -159,22 +159,22 @@ export class BotMonitorModule {
       title: `${!isVerified && !isTrusted ? 'ALERT: Unverified' : 'Notice:'} Bot Joined [${incidentId}]`,
       severity: !isVerified && !isTrusted ? 'HIGH' : 'INFO',
       description:
-        `A bot was added to **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+        `A bot account joined **${sanitizeDiscordText(guild.name, 80)}**.\n` +
         `${lookup.advisoryOnlyNotice}`,
       fields: [
         {
           name: 'Bot Identity',
-          value: `${formatUserIdentity(botId, botUsername)}\nCreated: ${lookup.accountCreatedAt} (${lookup.accountAgeDays} day(s) old${lookup.isNewBot ? ' — NEW BOT' : ''})`,
+          value: `${formatUserIdentity(botId, botUsername)}\nAccount created: ${lookup.accountCreatedAt} (${lookup.accountAgeDays}d old${lookup.isNewBot ? ' — recently created' : ''})`,
           inline: false,
         },
         {
-          name: 'Added By (Audit Log)',
+          name: 'Added By',
           value: formatUserIdentity(adderId, adderUsername),
           inline: true,
         },
         {
-          name: 'Verification & Trust',
-          value: `Discord Verified Flag: ${isVerified ? 'YES' : 'NO'}\nOwner Trusted List: ${isTrusted ? 'YES' : 'NO'}`,
+          name: 'Verification Status',
+          value: `Discord Verified: ${isVerified ? 'Yes' : 'No'}\nTrusted List: ${isTrusted ? 'Yes' : 'No'}`,
           inline: true,
         },
         {
@@ -183,13 +183,13 @@ export class BotMonitorModule {
           inline: false,
         },
         {
-          name: 'Advisory Signals (No AI Summary)',
+          name: 'Advisory Signals',
           value: sanitizeDiscordText(signalSummary, 1000),
           inline: false,
         },
         {
-          name: 'Advisory Internet Lookup (Untrusted Data)',
-          value: sourceLines.join('\n').slice(0, 1000) || 'No sources returned data.',
+          name: 'External Lookup Summary',
+          value: sourceLines.join('\n').slice(0, 1000) || 'No external sources returned data.',
           inline: false,
         },
       ],
@@ -328,13 +328,15 @@ export class BotMonitorModule {
       return sendOwnerDmReport(guild, {
         title: `Monitored ${roleLabel} Activity`,
         severity: params.isDestructive || params.abusiveReason ? 'HIGH' : 'INFO',
+        dedupeKey: `monitored_activity:${roleLabel}:${actorId}`,
+        cooldownMs: 5 * 60_000,
         description:
           `${roleLabel} **${formatUserIdentity(actorId, actorUsername)}** performed \`${params.actionType}\` on **${sanitizeDiscordText(params.targetName, 80)}** (${params.targetId}).` +
-          (params.abusiveReason ? `\nSuspicious signal: ${params.abusiveReason}` : ''),
+          (params.abusiveReason ? `\nRisk indicator: ${params.abusiveReason}` : ''),
         fields: [
           {
-            name: 'Watched Pair',
-            value: `Bot: ${formatUserIdentity(monitored.botId, monitored.botUsername)}\nAdder: ${formatUserIdentity(monitored.adderId, monitored.adderUsername)}`,
+            name: 'Monitored Pair',
+            value: `Bot: ${formatUserIdentity(monitored.botId, monitored.botUsername)}\nAdded by: ${formatUserIdentity(monitored.adderId, monitored.adderUsername)}`,
             inline: false,
           },
         ],
@@ -394,7 +396,6 @@ export class BotMonitorModule {
           reason,
           monitored,
         });
-        void sendMonitoredDm();
         return;
       }
 
@@ -427,9 +428,6 @@ export class BotMonitorModule {
           }),
         incidentWindowStartMs: earliestActionMs,
       });
-
-      // Notify monitored activity after lockdown/ban has already started/finished
-      void sendMonitoredDm();
     } finally {
       this.activeTriggers.delete(triggerKey);
     }
@@ -672,12 +670,12 @@ export class BotMonitorModule {
       title: `${this.dryRun ? '[DRY RUN] ' : ''}Raiding Bot Adder`,
       severity: 'CRITICAL',
       description:
-        `Bot **${formatUserIdentity(botId, botUsername)}** triggered raid protection on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
-        `Identified adder (from BotAdd audit log): **${formatUserIdentity(adderId, adderUsername)}**.`,
+        `Malicious bot **${formatUserIdentity(botId, botUsername)}** triggered automated defense on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+        `Identified inviter: **${formatUserIdentity(adderId, adderUsername)}**.`,
       fields: [
         {
-          name: 'Action Taken on Adder',
-          value: actionsTaken.join('\n') || 'Failed to ban adder (see failures)',
+          name: 'Enforcement Action',
+          value: actionsTaken.join('\n') || 'Action failed; review Platform Limits & Failures below.',
           inline: false,
         },
         {

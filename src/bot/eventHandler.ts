@@ -69,11 +69,11 @@ export function registerDiscordEventHandlers(params: {
 
         if (highestOther && botMember.roles.highest.position <= highestOther.position) {
           await sendOwnerDmReport(guild, {
-            title: 'Hierarchy Warning: BRAF-RP Role Is Not At Top',
+            title: 'Configuration Warning: Role Hierarchy Position',
             severity: 'HIGH',
             description:
-              `BRAF-RP's highest role (**${botMember.roles.highest.name}**, pos ${botMember.roles.highest.position}) is below **${highestOther.name}** (pos ${highestOther.position}).\n` +
-              `Move BRAF-RP's role to the VERY TOP of the Server Settings -> Roles list so it can act against raids.`,
+              `BRAF-RP's highest role (**${botMember.roles.highest.name}**, position ${botMember.roles.highest.position}) is currently below **${highestOther.name}** (position ${highestOther.position}).\n` +
+              `Please move the BRAF-RP role to the top of Server Settings → Roles so automated enforcement can act without hierarchy restrictions.`,
           });
         }
       } catch (error) {
@@ -100,6 +100,174 @@ export function registerDiscordEventHandlers(params: {
       );
     });
     await snapshotService.captureSnapshot(guild, 'LIVE').catch(() => undefined);
+  });
+
+  // Real-time zero-REST raid detection via Gateway Audit Log stream (GuildModeration intent)
+  const dispatchedAuditIds = new Set<string>();
+  const claimAuditId = (guildId: string, auditLogId: string): boolean => {
+    const key = `${guildId}:${auditLogId}`;
+    if (dispatchedAuditIds.has(key)) {
+      return false;
+    }
+    dispatchedAuditIds.add(key);
+    if (dispatchedAuditIds.size > 5000) {
+      const oldest = dispatchedAuditIds.values().next().value;
+      if (oldest) {
+        dispatchedAuditIds.delete(oldest);
+      }
+    }
+    return true;
+  };
+
+  client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
+    if (!isAllowedGuild(guild.id)) {
+      return;
+    }
+    try {
+      const actor = auditLogService.recordGatewayAuditEntry(guild, entry);
+      if (!actor || actor.executorId === guild.client.user?.id) {
+        return;
+      }
+
+      const targetId =
+        entry.target && typeof entry.target === 'object' && 'id' in entry.target
+          ? String(entry.target.id)
+          : entry.targetId ?? guild.id;
+
+      // Immediately record BotAdd adder in SQLite so adder bans never wait on REST /audit-logs
+      if (entry.action === AuditLogEvent.BotAdd && targetId) {
+        const botMember = guild.members.cache.get(targetId);
+        const botUsername = botMember?.user?.username ?? targetId;
+        const isTrusted = db.isTrustedEntity(guild.id, targetId, 'bot');
+        const config = db.getGuildConfig(guild.id);
+        const monitorUntil = new Date(
+          Date.now() + config.unverifiedBotMonitorHours * 3600_000,
+        ).toISOString();
+        if (!isTrusted) {
+          db.upsertMonitoredBot({
+            guildId: guild.id,
+            botId: targetId,
+            botUsername,
+            adderId: actor.executorId,
+            adderUsername: actor.executorUsername,
+            isVerified: false,
+            isTrusted: false,
+            monitorUntil,
+          });
+        }
+        return;
+      }
+
+      const actionMap: Partial<
+        Record<
+          AuditLogEvent,
+          | 'channel_create'
+          | 'channel_delete'
+          | 'channel_update'
+          | 'role_create'
+          | 'role_delete'
+          | 'role_update'
+          | 'guild_update'
+          | 'member_kick'
+          | 'member_ban'
+        >
+      > = {
+        [AuditLogEvent.ChannelCreate]: 'channel_create',
+        [AuditLogEvent.ChannelDelete]: 'channel_delete',
+        [AuditLogEvent.ChannelUpdate]: 'channel_update',
+        [AuditLogEvent.ChannelOverwriteCreate]: 'channel_update',
+        [AuditLogEvent.ChannelOverwriteUpdate]: 'channel_update',
+        [AuditLogEvent.ChannelOverwriteDelete]: 'channel_update',
+        [AuditLogEvent.RoleCreate]: 'role_create',
+        [AuditLogEvent.RoleDelete]: 'role_delete',
+        [AuditLogEvent.RoleUpdate]: 'role_update',
+        [AuditLogEvent.GuildUpdate]: 'guild_update',
+        [AuditLogEvent.MemberKick]: 'member_kick',
+        [AuditLogEvent.MemberBanAdd]: 'member_ban',
+      };
+
+      const actionType = actionMap[entry.action];
+      if (!actionType) {
+        return;
+      }
+
+      if (!claimAuditId(guild.id, entry.id)) {
+        return;
+      }
+
+      const nameChange = entry.changes?.find((c) => c.key === 'name');
+      const changedName =
+        nameChange && typeof nameChange.new === 'string'
+          ? nameChange.new
+          : guild.channels.cache.get(targetId)?.name ??
+            guild.roles.cache.get(targetId)?.name ??
+            (actionType === 'guild_update' ? guild.name : targetId);
+
+      const abusiveReason =
+        (actionType === 'channel_create' ||
+          actionType === 'channel_update' ||
+          actionType === 'role_create' ||
+          actionType === 'role_update' ||
+          actionType === 'guild_update') &&
+        isAbusiveName(changedName)
+          ? `Abusive ${actionType.replace('_', ' ')} detected: "${sanitizeDiscordText(changedName, 60)}"`
+          : null;
+
+      auditLogService.markEntryProcessed(guild.id, entry.id);
+      db.recordActionEvent({
+        guildId: guild.id,
+        actorId: actor.executorId,
+        actorUsername: actor.executorUsername,
+        actorIsBot: actor.executorIsBot,
+        actionType,
+        targetId,
+        targetName: changedName,
+        auditLogId: entry.id,
+      });
+
+      if (actor.executorIsBot) {
+        await botMonitorModule.recordAndEvaluateBotOrAdderAction({
+          guild,
+          actorId: actor.executorId,
+          actorUsername: actor.executorUsername,
+          actorIsBot: true,
+          actionType,
+          targetId,
+          targetName: changedName,
+          auditLogId: entry.id,
+          isDestructive: true,
+          abusiveReason,
+        });
+      } else if (actionType === 'member_kick' || actionType === 'member_ban') {
+        await memberRaidModule.evaluateHumanMassModerationAction({
+          guild,
+          actorId: actor.executorId,
+          actorUsername: actor.executorUsername,
+          actionType,
+          targetId,
+          targetName: changedName,
+        });
+      } else {
+        await memberRaidModule.evaluateHumanDestructiveAction({
+          guild,
+          actorId: actor.executorId,
+          actorUsername: actor.executorUsername,
+          actionType,
+          targetId,
+          targetName: changedName,
+          structuralDamageOccurred: true,
+        });
+      }
+    } catch (error) {
+      logger.error(
+        {
+          guildId: guild.id,
+          auditLogId: entry.id,
+          err: error instanceof Error ? error.message : String(error),
+        },
+        'GuildAuditLogEntryCreate fast-path handler error',
+      );
+    }
   });
 
   client.on(Events.InteractionCreate, async (interaction) => {
@@ -198,10 +366,10 @@ export function registerDiscordEventHandlers(params: {
         targetId: member.id,
         maxAgeMs: 25_000,
         retryAttempts: 4,
-        retryDelayMs: 120,
+        retryDelayMs: 60,
         preferUnfiltered: true,
       });
-      if (actor && actor.executorId !== guild.client.user?.id) {
+      if (actor && actor.executorId !== guild.client.user?.id && claimAuditId(guild.id, actor.auditLogId)) {
         const targetUsername = member.user?.username ?? 'unknown';
         db.recordActionEvent({
           guildId: guild.id,
@@ -262,10 +430,10 @@ export function registerDiscordEventHandlers(params: {
         targetId: ban.user.id,
         maxAgeMs: 25_000,
         retryAttempts: 4,
-        retryDelayMs: 120,
+        retryDelayMs: 60,
         preferUnfiltered: true,
       });
-      if (actor && actor.executorId !== guild.client.user?.id) {
+      if (actor && actor.executorId !== guild.client.user?.id && claimAuditId(guild.id, actor.auditLogId)) {
         const targetUsername = ban.user.username ?? 'unknown';
         db.recordActionEvent({
           guildId: guild.id,
@@ -345,10 +513,10 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.ChannelCreate,
       targetId: channel.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
-    if (!actor || actor.executorId === guild.client.user?.id) {
+    if (!actor || actor.executorId === guild.client.user?.id || !claimAuditId(guild.id, actor.auditLogId)) {
       return;
     }
 
@@ -429,14 +597,14 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.ChannelDelete,
       targetId: channel.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
     if (!actor) {
       return;
     }
     db.updateTombstoneActor(tombstoneId, actor.executorId, actor.executorUsername);
-    if (actor.executorId === guild.client.user?.id) {
+    if (actor.executorId === guild.client.user?.id || !claimAuditId(guild.id, actor.auditLogId)) {
       return;
     }
 
@@ -549,7 +717,7 @@ export function registerDiscordEventHandlers(params: {
           targetId: newChannel.id,
           maxAgeMs: 25_000,
           retryAttempts: 4,
-          retryDelayMs: 120,
+          retryDelayMs: 60,
         })
       : await auditLogService.findActorForEvent({
           guild,
@@ -557,7 +725,7 @@ export function registerDiscordEventHandlers(params: {
           targetId: newChannel.id,
           maxAgeMs: 25_000,
           retryAttempts: 4,
-          retryDelayMs: 120,
+          retryDelayMs: 60,
           preferUnfiltered: true,
         });
     if (!actor) {
@@ -567,7 +735,7 @@ export function registerDiscordEventHandlers(params: {
       db.updateTombstoneActor(tombstoneId, actor.executorId, actor.executorUsername);
     }
 
-    if (actor.executorId === guild.client.user?.id) {
+    if (actor.executorId === guild.client.user?.id || !claimAuditId(guild.id, actor.auditLogId)) {
       return;
     }
 
@@ -644,10 +812,10 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.RoleCreate,
       targetId: role.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
-    if (!actor || actor.executorId === guild.client.user?.id) {
+    if (!actor || actor.executorId === guild.client.user?.id || !claimAuditId(guild.id, actor.auditLogId)) {
       return;
     }
 
@@ -728,14 +896,14 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.RoleDelete,
       targetId: role.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
     if (!actor) {
       return;
     }
     db.updateTombstoneActor(tombstoneId, actor.executorId, actor.executorUsername);
-    if (actor.executorId === guild.client.user?.id) {
+    if (actor.executorId === guild.client.user?.id || !claimAuditId(guild.id, actor.auditLogId)) {
       return;
     }
 
@@ -819,13 +987,16 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.RoleUpdate,
       targetId: newRole.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
     if (!actor || actor.executorId === guild.client.user?.id) {
       return;
     }
     db.updateTombstoneActor(tombstoneId, actor.executorId, actor.executorUsername);
+    if (!claimAuditId(guild.id, actor.auditLogId)) {
+      return;
+    }
 
     db.recordActionEvent({
       guildId: guild.id,
@@ -921,13 +1092,16 @@ export function registerDiscordEventHandlers(params: {
       action: AuditLogEvent.GuildUpdate,
       targetId: newGuild.id,
       retryAttempts: 4,
-      retryDelayMs: 120,
+      retryDelayMs: 60,
       preferUnfiltered: true,
     });
     if (!actor || actor.executorId === newGuild.client.user?.id) {
       return;
     }
     db.updateTombstoneActor(tombstoneId, actor.executorId, actor.executorUsername);
+    if (!claimAuditId(newGuild.id, actor.auditLogId)) {
+      return;
+    }
 
     db.recordActionEvent({
       guildId: newGuild.id,

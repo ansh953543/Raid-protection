@@ -11,16 +11,28 @@ export interface OwnerDmPayload {
   fields?: Array<{ name: string; value: string; inline?: boolean }>;
   failures?: ActionFailure[];
   footer?: string;
+  /** Optional key to suppress duplicate non-critical DMs within cooldownMs. */
+  dedupeKey?: string;
+  cooldownMs?: number;
 }
 
 const SEVERITY_COLORS: Record<OwnerDmPayload['severity'], ColorResolvable> = {
-  INFO: 0x2563eb,
-  HIGH: 0xf59e0b,
-  CRITICAL: 0xdc2626,
+  INFO: 0x1e3a5f,
+  HIGH: 0xd97706,
+  CRITICAL: 0xb91c1c,
 };
+
+const SEVERITY_LABELS: Record<OwnerDmPayload['severity'], string> = {
+  INFO: 'Informational',
+  HIGH: 'High Priority',
+  CRITICAL: 'Critical',
+};
+
+const lastSentByDedupeKey = new Map<string, number>();
 
 export interface OwnerDmDeliveryResult {
   delivered: boolean;
+  suppressed?: boolean;
   ownerId: string;
   ownerUsername: string;
   error?: string;
@@ -33,14 +45,37 @@ export async function sendOwnerDmReport(
   let ownerId = guild.ownerId;
   let ownerUsername = 'unknown';
 
+  if (payload.dedupeKey && payload.cooldownMs && payload.cooldownMs > 0) {
+    const key = `${guild.id}:${payload.dedupeKey}`;
+    const lastSent = lastSentByDedupeKey.get(key) ?? 0;
+    const now = Date.now();
+    if (now - lastSent < payload.cooldownMs) {
+      logger.debug(
+        { guildId: guild.id, title: payload.title, dedupeKey: payload.dedupeKey },
+        'Suppressed duplicate owner DM within cooldown window',
+      );
+      return { delivered: false, suppressed: true, ownerId, ownerUsername };
+    }
+    lastSentByDedupeKey.set(key, now);
+    if (lastSentByDedupeKey.size > 2000) {
+      const oldest = lastSentByDedupeKey.keys().next().value;
+      if (oldest) {
+        lastSentByDedupeKey.delete(oldest);
+      }
+    }
+  }
+
   try {
     const owner = await runWithRetry(() => guild.fetchOwner(), {
       context: 'fetch_guild_owner',
+      maxAttempts: 2,
+      baseDelayMs: 120,
     });
     ownerId = owner.id;
     ownerUsername = owner.user.username;
 
     const embed = new EmbedBuilder()
+      .setAuthor({ name: `BRAF-RP Security Operations • ${SEVERITY_LABELS[payload.severity]}` })
       .setTitle(sanitizeDiscordText(payload.title, 240))
       .setColor(SEVERITY_COLORS[payload.severity])
       .setDescription(sanitizeDiscordText(payload.description, 3800))
@@ -49,16 +84,16 @@ export async function sendOwnerDmReport(
     const fields = [...(payload.fields ?? [])];
     if (payload.failures && payload.failures.length > 0) {
       const failureLines = payload.failures
-        .slice(0, 12)
+        .slice(0, 10)
         .map(
           (f) =>
             `• [${f.targetType}] ${sanitizeDiscordText(f.targetName, 40)} (${f.targetId}) — ${sanitizeDiscordText(f.action, 40)}: ${sanitizeDiscordText(f.reason, 140)}`,
         );
-      if (payload.failures.length > 12) {
-        failureLines.push(`... and ${payload.failures.length - 12} more failure(s). Check /raidprotection report.`);
+      if (payload.failures.length > 10) {
+        failureLines.push(`…and ${payload.failures.length - 10} additional item(s). Run /raidprotection report for full details.`);
       }
       fields.push({
-        name: `Action Limits / Failures (${payload.failures.length})`,
+        name: `Platform Limits & Failures (${payload.failures.length})`,
         value: failureLines.join('\n').slice(0, 1020),
         inline: false,
       });
@@ -66,7 +101,7 @@ export async function sendOwnerDmReport(
 
     for (const field of fields.slice(0, 24)) {
       embed.addFields({
-        name: sanitizeDiscordText(field.name, 250) || 'Detail',
+        name: sanitizeDiscordText(field.name, 250) || 'Details',
         value: sanitizeDiscordText(field.value, 1000) || 'N/A',
         inline: Boolean(field.inline),
       });
@@ -74,13 +109,15 @@ export async function sendOwnerDmReport(
 
     embed.setFooter({
       text: sanitizeDiscordText(
-        payload.footer ?? `BRAF-RP • Guild: ${guild.name} (${guild.id})`,
+        payload.footer ?? `BRAF-RP • Server: ${guild.name} (${guild.id})`,
         200,
       ),
     });
 
     await runWithRetry(() => owner.send({ embeds: [embed] }), {
       context: 'send_owner_dm',
+      maxAttempts: 2,
+      baseDelayMs: 120,
     });
 
     logger.info(

@@ -114,13 +114,13 @@ export class LockdownService {
         try {
           const resumed = await this.executeLockdownPhases(guild, existingState.incidentId);
           void sendOwnerDmReport(guild, {
-            title: `Lockdown Finished (Resumed) [${existingState.incidentId}]`,
+            title: `Lockdown Finalized (Resumed) [${existingState.incidentId}]`,
             severity: resumed.failures.length > 0 ? 'HIGH' : 'CRITICAL',
             description:
-              `BRAF-RP completed the remaining lockdown steps on **${guild.name}**.\n` +
-              `Channels locked: ${resumed.channelsLocked}\n` +
-              `Members/bots stripped: ${resumed.membersStripped}\n` +
-              `Run \`/raidprotection unlock\` when ready to clean up spam artifacts, recreate deleted channels/roles, revert renames, and restore exact permissions.`,
+              `BRAF-RP completed remaining lockdown tasks on **${guild.name}**.\n` +
+              `• Channels locked: **${resumed.channelsLocked}**\n` +
+              `• Members/bots stripped: **${resumed.membersStripped}**\n\n` +
+              `Use \`/raidprotection unlock\` when ready to clean up incident artifacts and restore exact permissions and roles.`,
             failures: resumed.failures,
           }).catch(() => undefined);
           return {
@@ -260,20 +260,23 @@ export class LockdownService {
         title: `${this.dryRun ? '[DRY RUN] ' : ''}LOCKDOWN ACTIVATED [${incidentId}]`,
         severity: 'CRITICAL',
         description:
-          `${this.dryRun ? 'DRY RUN MODE — No bans, role removals, channel locks, or deletions will be performed.\n' : ''}` +
-          `BRAF-RP ${this.dryRun ? 'would lock down' : 'is locking down'} **${guild.name}** immediately.\n` +
-          `Reason: ${reason}\n` +
-          `Triggered by: ${formatUserIdentity(triggeredBy.id, triggeredBy.username)}`,
+          `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions will be executed.\n' : ''}` +
+          `Automated lockdown has been initiated on **${guild.name}**.\n` +
+          `Trigger: ${formatUserIdentity(triggeredBy.id, triggeredBy.username)}\n` +
+          `Reason: ${reason}`,
         fields: [
           {
-            name: 'Sequence',
+            name: 'Response Protocol',
             value:
-              '1. Remove threat (if applicable)\n2. Owner DM sent\n3. Recording exact channel overwrites & member roles to SQLite\n4. Locking all channels (Owner & BRAF-RP keep access)\n5. Stripping all removable roles from all members & bots',
+              '1. Neutralize threat accounts (bot & inviter)\n' +
+              '2. Freeze pre-incident snapshot and tombstones\n' +
+              '3. Restrict all channels (owner and BRAF-RP retain access)\n' +
+              '4. Remove assignable roles from members and bots',
             inline: false,
           },
           {
-            name: 'Recovery',
-            value: 'Only the server owner can end lockdown using `/raidprotection unlock`.',
+            name: 'Recovery Command',
+            value: 'Server owner only: `/raidprotection unlock`',
             inline: false,
           },
         ],
@@ -514,15 +517,15 @@ export class LockdownService {
       await sendOwnerDmReport(guild, {
         title:
           failures.length > 0
-            ? `Lockdown Complete With Warnings [${incidentId}]`
+            ? `Lockdown Summary (With Warnings) [${incidentId}]`
             : `Lockdown Complete [${incidentId}]`,
         severity: failures.length > 0 ? 'HIGH' : 'CRITICAL',
         description:
           `${botBanSummary ? `• ${botBanSummary}\n` : ''}` +
           `• Channels locked: **${execResult.channelsLocked}/${channelRecords.length}**\n` +
-          `• Members/bots stripped: **${execResult.membersStripped}/${memberRecords.length}**\n` +
-          `• Pre-incident snapshot saved: **#${frozenSnapshotId}** (includes tombstones since raid start)\n\n` +
-          `Server is held in **LOCKED** mode so no further damage happens. Run \`/raidprotection unlock\` when ready to delete raid-created spam channels/roles, recreate deleted channels/roles, revert renames/settings, and restore exact overwrites & member roles.`,
+          `• Accounts stripped: **${execResult.membersStripped}/${memberRecords.length}**\n` +
+          `• Pre-incident snapshot: **#${frozenSnapshotId}**\n\n` +
+          `The server remains locked to prevent further changes. Run \`/raidprotection unlock\` to remove incident artifacts and restore the pre-incident state.`,
         failures,
       });
 

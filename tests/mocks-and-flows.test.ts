@@ -3053,4 +3053,117 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
       db.close();
     }
   });
+
+  it('detects BotAdd and abusive channel create via real-time GuildAuditLogEntryCreate with zero REST audit-log calls', async () => {
+    const db = new RaidDatabase(':memory:');
+    const snapshotService = new SnapshotService(db);
+    try {
+      const harness = createFakeGuildHarness();
+      const adder = addMockMember(harness, { id: 'u_lazy_adder', username: 'lazyplayer0233' });
+      const raidBot = addMockMember(harness, { id: 'bot_cxe', username: 'cxe', bot: true });
+      let restAuditCalls = 0;
+      harness.setAuditLogHandler(() => {
+        restAuditCalls += 1;
+        return [];
+      });
+
+      const client = Object.assign(new EventEmitter(), { user: harness.client.user, users: { cache: new Map() } });
+      (harness.guild as unknown as { client: unknown }).client = client;
+
+      registerDiscordEventHandlers({
+        client: client as unknown as Client,
+        db,
+        snapshotService,
+        auditLogService: new AuditLogService(db),
+        lockdownService: new LockdownService(db, snapshotService, { dryRun: false }),
+      });
+
+      const emit = async (event: string, ...args: unknown[]) => {
+        await Promise.all(client.listeners(event).map((l) => l(...args)));
+      };
+
+      const start = Date.now();
+      await emit(
+        Events.GuildAuditLogEntryCreate,
+        {
+          id: '900001',
+          action: AuditLogEvent.BotAdd,
+          target: { id: raidBot.id },
+          targetId: raidBot.id,
+          executor: { id: adder.id, username: adder.user.username, bot: false, partial: false },
+          changes: [],
+          createdTimestamp: Date.now(),
+        },
+        harness.guild,
+      );
+
+      await emit(
+        Events.GuildAuditLogEntryCreate,
+        {
+          id: '900002',
+          action: AuditLogEvent.ChannelCreate,
+          target: { id: 'ch_spam_1' },
+          targetId: 'ch_spam_1',
+          executor: { id: raidBot.id, username: raidBot.user.username, bot: true, partial: false },
+          changes: [{ key: 'name', new: '📊-fucked-by-op' }],
+          createdTimestamp: Date.now(),
+        },
+        harness.guild,
+      );
+      const elapsedMs = Date.now() - start;
+
+      assert.equal(restAuditCalls, 0, 'real-time gateway audit path must make zero REST audit log calls');
+      assert.deepEqual(harness.bans.map((b) => b.userId), [raidBot.id, adder.id]);
+      assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
+      assert.ok(elapsedMs < 100, `expected <100ms local detection & lockdown, got ${elapsedMs}ms`);
+    } finally {
+      snapshotService.cancelScheduledLiveRefresh('100000000000000001');
+      db.close();
+    }
+  });
+
+  it('suppresses duplicate Monitored Bot Adder Activity DMs within 5 minutes and formats DMs professionally', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness();
+      const adder = addMockMember(harness, { id: 'u_spam_adder', username: 'spam_adder' });
+      const bot = addMockMember(harness, { id: 'bot_spam_pair', username: 'pair_bot', bot: true });
+      db.upsertMonitoredBot({
+        guildId: harness.guild.id,
+        botId: bot.id,
+        botUsername: bot.user.username,
+        adderId: adder.id,
+        adderUsername: adder.user.username,
+        isVerified: false,
+        isTrusted: false,
+        monitorUntil: new Date(Date.now() + 3600_000).toISOString(),
+      });
+
+      const monitor = new BotMonitorModule(
+        db,
+        new AuditLogService(db),
+        new LockdownService(db, new SnapshotService(db), { dryRun: false }),
+        { dryRun: false },
+      );
+
+      for (let i = 1; i <= 5; i += 1) {
+        await monitor.recordAndEvaluateBotOrAdderAction({
+          guild: harness.guild,
+          actorId: adder.id,
+          actorUsername: adder.user.username,
+          actorIsBot: false,
+          actionType: 'channel_update',
+          targetId: `ch_${i}`,
+          targetName: `ch-${i}`,
+          isDestructive: false,
+        });
+      }
+
+      assert.equal(harness.dms.length, 1, '5 rapid monitored adder edits should send only 1 consolidated DM');
+      const rawEmbed = harness.dms[0]?.embeds?.[0]?.data as { author?: { name?: string } } | undefined;
+      assert.match(rawEmbed?.author?.name ?? '', /BRAF-RP Security Operations/);
+    } finally {
+      db.close();
+    }
+  });
 });
