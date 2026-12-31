@@ -286,6 +286,14 @@ BRAF-RP includes built-in resilience and zero-cost monitoring/deployment connect
 - After a test raid, the lockdown persists across restarts and deploys. Run `/raidprotection unlock` before the next test, and unban your test accounts.
 - Keep the BRAF-RP role at the top of the role list, or bans fail.
 
+### Who is counted for kicks and bans
+| Who kicks or bans | Default limit | What happens | Change with |
+| --- | --- | --- | --- |
+| A user | 2 in 60s | Kicked, then banned if they rejoin | `member_mod_threshold` |
+| A bot | 3 in 60s | Bot banned, its adder banned, server locked | `bot_threshold` |
+
+The server owner is never punished. Trusted users are exempt; trusted bots are not.
+
 ### Bot kicks and bans
 - Kicks and bans by a bot count toward the bot destructive limit (default 3 in 60s, `bot_threshold`), together with its channel and role actions.
 - This applies to moderation bots too, even trusted ones. A legitimate burst of bans gets the bot and its adder banned and locks the server, so raise `bot_threshold` if a moderation bot bans in bursts.
