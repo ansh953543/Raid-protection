@@ -162,7 +162,8 @@ export class LockdownService {
           context: 'lockdown_fetch_me',
         }));
 
-      // Step 1: If triggered by a malicious bot, BAN IT FIRST with zero preceding DM/fetch delay
+      // Step 1: Fire malicious bot ban (and concurrent adder ban when provided) with zero DM/fetch delay!
+      let botBanTask: Promise<void> = Promise.resolve();
       const botTarget =
         params.botToRemoveFirst ??
         (params.botIdToRemoveFirst ? guild.members.cache.get(params.botIdToRemoveFirst.id) ?? null : null);
@@ -175,25 +176,26 @@ export class LockdownService {
               `[DRY RUN] WOULD BAN malicious bot ${formatUserIdentity(botTarget.id, botTarget.user.username)}`,
             );
           } else {
-            try {
-              await runWithRetry(
-                () => botTarget.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
-                { context: 'lockdown_ban_malicious_bot', maxAttempts: 2, baseDelayMs: 120 },
-              );
-              actionsTaken.push(
-                `Banned malicious bot ${formatUserIdentity(botTarget.id, botTarget.user.username)}`,
-              );
-            } catch (error) {
-              failures.push(
-                toFailure(
-                  'bot',
-                  botTarget.id,
-                  botTarget.user.username,
-                  'ban_malicious_bot',
-                  error instanceof Error ? error.message : String(error),
-                ),
-              );
-            }
+            botBanTask = runWithRetry(
+              () => botTarget.ban({ reason: `BRAF-RP Lockdown (${incidentId}): ${reason}` }),
+              { context: 'lockdown_ban_malicious_bot', maxAttempts: 2, baseDelayMs: 120 },
+            )
+              .then(() => {
+                actionsTaken.push(
+                  `Banned malicious bot ${formatUserIdentity(botTarget.id, botTarget.user.username)}`,
+                );
+              })
+              .catch((error) => {
+                failures.push(
+                  toFailure(
+                    'bot',
+                    botTarget.id,
+                    botTarget.user.username,
+                    'ban_malicious_bot',
+                    error instanceof Error ? error.message : String(error),
+                  ),
+                );
+              });
           }
         } else {
           failures.push(
@@ -222,26 +224,27 @@ export class LockdownService {
           botMember.permissions.has(PermissionFlagsBits.BanMembers) &&
           typeof guild.members.ban === 'function'
         ) {
-          try {
-            await runWithRetry(
-              () =>
-                guild.members.ban(targetId, {
-                  reason: `BRAF-RP Lockdown (${incidentId}): ${reason}`,
-                }),
-              { context: 'lockdown_ban_malicious_bot_by_id', maxAttempts: 2, baseDelayMs: 120 },
-            );
-            actionsTaken.push(`Banned malicious bot ${formatUserIdentity(targetId, targetUsername)}`);
-          } catch (error) {
-            failures.push(
-              toFailure(
-                'bot',
-                targetId,
-                targetUsername,
-                'ban_malicious_bot',
-                error instanceof Error ? error.message : String(error),
-              ),
-            );
-          }
+          botBanTask = runWithRetry(
+            () =>
+              guild.members.ban(targetId, {
+                reason: `BRAF-RP Lockdown (${incidentId}): ${reason}`,
+              }),
+            { context: 'lockdown_ban_malicious_bot_by_id', maxAttempts: 2, baseDelayMs: 120 },
+          )
+            .then(() => {
+              actionsTaken.push(`Banned malicious bot ${formatUserIdentity(targetId, targetUsername)}`);
+            })
+            .catch((error) => {
+              failures.push(
+                toFailure(
+                  'bot',
+                  targetId,
+                  targetUsername,
+                  'ban_malicious_bot',
+                  error instanceof Error ? error.message : String(error),
+                ),
+              );
+            });
         } else {
           failures.push(
             toFailure(
@@ -255,10 +258,28 @@ export class LockdownService {
         }
       }
 
+      // Launch adder ban concurrently with bot ban so both REST PUT /bans fire in the same tick!
+      const followUpTask = params.onBotRemovedFirst
+        ? params.onBotRemovedFirst().catch((error) => {
+            logger.error(
+              {
+                guildId: guild.id,
+                incidentId,
+                err: error instanceof Error ? error.message : String(error),
+              },
+              'onBotRemovedFirst hook failed during lockdown activation',
+            );
+          })
+        : Promise.resolve();
+
+      await Promise.all([botBanTask, followUpTask]);
+
       // Step 2: Dispatch owner DM non-blocking so DM delivery latency never delays channel lockdown!
       void sendOwnerDmReport(guild, {
         title: `${this.dryRun ? '[DRY RUN] ' : ''}LOCKDOWN ACTIVATED [${incidentId}]`,
         severity: 'CRITICAL',
+        dedupeKey: `lockdown_activated:${incidentId}`,
+        cooldownMs: 10 * 60_000,
         description:
           `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions will be executed.\n' : ''}` +
           `Automated lockdown has been initiated on **${guild.name}**.\n` +
@@ -282,20 +303,6 @@ export class LockdownService {
         ],
         failures: [...failures],
       }).catch(() => undefined);
-
-      // Ban raiding bot's adder (or custom immediate follow-up) BEFORE snapshot/channel locks finish!
-      if (params.onBotRemovedFirst) {
-        await params.onBotRemovedFirst().catch((error) => {
-          logger.error(
-            {
-              guildId: guild.id,
-              incidentId,
-              err: error instanceof Error ? error.message : String(error),
-            },
-            'onBotRemovedFirst hook failed during lockdown activation',
-          );
-        });
-      }
 
       // Step 3: Determine incident window start (earliest destructive action by triggerer)
       // and freeze pre-incident snapshot reconstructed from tombstones since that timestamp.
@@ -336,34 +343,30 @@ export class LockdownService {
               return guild.channels.cache;
             });
 
-      const expectedMemberCount =
-        typeof guild.memberCount === 'number' && guild.memberCount > 0 ? guild.memberCount : 0;
-      const memberCacheLooksComplete =
-        expectedMemberCount > 0
-          ? guild.members.cache.size >= Math.max(expectedMemberCount - 1, 1)
-          : guild.members.cache.size > 0;
-
-      const membersCollection = memberCacheLooksComplete
-        ? guild.members.cache
-        : await Promise.race([
-            runWithRetry(() => guild.members.fetch(), {
-              context: 'lockdown_fetch_members',
-              maxAttempts: 1,
-            }),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('lockdown_fetch_members timed out after 800ms')), 800),
-            ),
-          ]).catch((error) => {
-            const msg = error instanceof Error ? error.message : String(error);
-            logger.warn(
-              { guildId: guild.id, incidentId, err: msg },
-              'lockdown_fetch_members failed; falling back to guild.members.cache',
-            );
-            failures.push(
-              toFailure('guild', guild.id, guild.name, 'fetch_members', `${msg} (used cache fallback)`),
-            );
-            return guild.members.cache;
-          });
+      // Use live members.cache immediately whenever populated (GuildMembers intent keeps it warm!)
+      // so Opcode 8 or REST fetch latency can NEVER delay channel locking during an active raid.
+      const membersCollection =
+        guild.members.cache.size > 0
+          ? guild.members.cache
+          : await Promise.race([
+              runWithRetry(() => guild.members.fetch(), {
+                context: 'lockdown_fetch_members',
+                maxAttempts: 1,
+              }),
+              new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('lockdown_fetch_members timed out after 800ms')), 800),
+              ),
+            ]).catch((error) => {
+              const msg = error instanceof Error ? error.message : String(error);
+              logger.warn(
+                { guildId: guild.id, incidentId, err: msg },
+                'lockdown_fetch_members failed; falling back to guild.members.cache',
+              );
+              failures.push(
+                toFailure('guild', guild.id, guild.name, 'fetch_members', `${msg} (used cache fallback)`),
+              );
+              return guild.members.cache;
+            });
 
       const channelRecords: Omit<LockdownChannelRecord, 'status' | 'errorMessage'>[] = [];
       for (const ch of channelsCollection.values()) {
@@ -384,6 +387,7 @@ export class LockdownService {
       const memberRecords: Omit<LockdownMemberRecord, 'status' | 'errorMessage'>[] = [];
       let skippedUnremovableRolesCount = 0;
 
+      const seenUnremovable = new Set<string>();
       for (const member of membersCollection.values()) {
         // Only server owner and BRAF-RP itself keep their access during lockdown.
         // Every other member — including all bots — loses removable roles.
@@ -392,6 +396,11 @@ export class LockdownService {
         }
         const classification = classifyMemberRolesForStrip(guild, botMember, member);
         for (const unremovable of classification.unremovableRoles) {
+          const dedupeRoleKey = `${member.id}:${unremovable.roleId}`;
+          if (seenUnremovable.has(dedupeRoleKey)) {
+            continue;
+          }
+          seenUnremovable.add(dedupeRoleKey);
           skippedUnremovableRolesCount += 1;
           failures.push(
             toFailure(
@@ -452,10 +461,10 @@ export class LockdownService {
           title: `[DRY RUN] Lockdown Plan Summary [${incidentId}]`,
           severity: 'HIGH',
           description:
-            `DRY RUN MODE — No channels were locked, no roles were removed, and no bans were executed.\n` +
-            `Would lock: ${channelRecords.length} channel(s)\n` +
-            `Would strip: ${memberRecords.length} member(s)/bot(s)\n` +
-            `Would skip unremovable roles: ${skippedUnremovableRolesCount}`,
+            `Dry-run mode is enabled. No channels were locked, no roles were removed, and no bans were executed.\n` +
+            `• Channels to lock: ${channelRecords.length}\n` +
+            `• Accounts to strip: ${memberRecords.length}\n` +
+            `• Unremovable roles to skip: ${skippedUnremovableRolesCount}`,
           failures,
         });
 
@@ -520,6 +529,8 @@ export class LockdownService {
             ? `Lockdown Summary (With Warnings) [${incidentId}]`
             : `Lockdown Complete [${incidentId}]`,
         severity: failures.length > 0 ? 'HIGH' : 'CRITICAL',
+        dedupeKey: `lockdown_complete:${incidentId}`,
+        cooldownMs: 10 * 60_000,
         description:
           `${botBanSummary ? `• ${botBanSummary}\n` : ''}` +
           `• Channels locked: **${execResult.channelsLocked}/${channelRecords.length}**\n` +
@@ -550,8 +561,10 @@ export class LockdownService {
       );
       failures.push(toFailure('guild', guild.id, guild.name, 'activate_lockdown', msg));
       await sendOwnerDmReport(guild, {
-        title: `LOCKDOWN ERROR [${incidentId}]`,
+        title: `Lockdown Error [${incidentId}]`,
         severity: 'CRITICAL',
+        dedupeKey: `lockdown_error:${incidentId}`,
+        cooldownMs: 5 * 60_000,
         description:
           `BRAF-RP encountered an error while activating lockdown on **${guild.name}**.\n` +
           `Error: \`${msg.slice(0, 400)}\`\n` +
@@ -897,8 +910,8 @@ export class LockdownService {
           title: `[DRY RUN] Snapshot Restore Plan [#${snapshot.id}]`,
           severity: 'INFO',
           description:
-            `DRY RUN MODE — No changes were applied.\n` +
-            `Would restore from Snapshot **#${snapshot.id}** (${snapshot.kind}, ${snapshot.channels.length} channels, ${snapshot.roles.length} roles, ${snapshot.members.length} members).`,
+            `Dry-run mode is enabled. No changes were applied.\n` +
+            `Planned restore from Snapshot **#${snapshot.id}** (${snapshot.kind}, ${snapshot.channels.length} channels, ${snapshot.roles.length} roles, ${snapshot.members.length} members).`,
         });
         return {
           incidentId,
@@ -1019,8 +1032,8 @@ export class LockdownService {
           title: `[DRY RUN] Unlock & Restore Plan [${incidentId}]`,
           severity: 'INFO',
           description:
-            `DRY RUN MODE — No channels, roles, or artifacts were modified or deleted.\n` +
-            `Would delete ${artCount} tracked incident artifact(s), restore ${chCount} channel overwrite set(s), and restore ${mCount} member/bot role list(s).`,
+            `Dry-run mode is enabled. No channels, roles, or artifacts were modified or deleted.\n` +
+            `Planned actions: delete ${artCount} tracked incident artifact(s), restore ${chCount} channel overwrite set(s), and restore ${mCount} member/bot role list(s).`,
         });
         return {
           incidentId,
@@ -1078,19 +1091,19 @@ export class LockdownService {
         title: `Unlock & Exact Restore Complete [${incidentId}]`,
         severity: result.failures.length > 0 ? 'HIGH' : 'INFO',
         description:
-          `Server unlock executed by ${formatUserIdentity(ownerActor.id, ownerActor.username)}.\n` +
-          `Permissions were NOT reset—exact recorded channel overwrites, roles, names, and settings were restored and verified.`,
+          `Server unlock completed by ${formatUserIdentity(ownerActor.id, ownerActor.username)}.\n` +
+          `Exact recorded channel overwrites, roles, names, and server settings were restored and verified.`,
         fields: [
           {
             name: 'Verification Summary',
             value:
-              `• Incident-created artifacts deleted: ${result.artifactsDeleted}\n` +
+              `• Incident artifacts removed: ${result.artifactsDeleted}\n` +
               `• Deleted roles recreated: ${result.rolesRecreated}\n` +
               `• Deleted channels recreated: ${result.channelsRecreated}\n` +
-              `• Edited channels/roles reverted: ${result.entitiesReverted} (server settings reverted: ${result.guildSettingsReverted ? 'YES' : 'NO'})\n` +
-              `• Channels restored & verified: ${result.channelsRestored} / ${result.channelsVerified}\n` +
-              `• Members/bots restored & verified: ${result.membersRestored} / ${result.membersVerified}\n` +
-              `• Note: Deleted messages and channel history cannot be restored via the Discord API.`,
+              `• Edited channels/roles reverted: ${result.entitiesReverted} (server settings: ${result.guildSettingsReverted ? 'Yes' : 'No'})\n` +
+              `• Channels restored & verified: ${result.channelsRestored}/${result.channelsVerified}\n` +
+              `• Accounts restored & verified: ${result.membersRestored}/${result.membersVerified}\n` +
+              `• Platform limitation: deleted message history cannot be restored via the Discord API.`,
             inline: false,
           },
           ...(result.skippedUnassignableNotes.length > 0

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { describe, it } from 'node:test';
+import { beforeEach, describe, it } from 'node:test';
 import {
   ApplicationIntegrationType,
   AuditLogEvent,
@@ -31,11 +31,19 @@ import {
 import { isAbusiveName } from '../src/services/safetyChecks.js';
 import { AuditLogService } from '../src/services/auditLogService.js';
 import { LockdownService } from '../src/services/lockdownService.js';
+import {
+  resetOwnerDmThrottleForTests,
+  sendOwnerDmReport,
+} from '../src/services/ownerNotifier.js';
 import { SnapshotService } from '../src/services/snapshotService.js';
 import {
   applyTimeoutWithAdminFallback,
   restoreSavedMemberRoles,
 } from '../src/services/timeoutService.js';
+
+beforeEach(() => {
+  resetOwnerDmThrottleForTests();
+});
 
 class MockCollection<K, V> extends Map<K, V> {
   public filter(fn: (value: V, key: K) => boolean): MockCollection<K, V> {
@@ -1109,6 +1117,7 @@ describe('BRAF-RP Mock Flows: Member Raid, Trusted/Verified Bot Limits & Unverif
 
   it('bans the user who added a raiding bot, but not trusted adders', async () => {
     for (const trusted of [false, true]) {
+      resetOwnerDmThrottleForTests();
       const db = new RaidDatabase(':memory:');
       try {
         const harness = createFakeGuildHarness();
@@ -3115,7 +3124,7 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
       assert.equal(restAuditCalls, 0, 'real-time gateway audit path must make zero REST audit log calls');
       assert.deepEqual(harness.bans.map((b) => b.userId), [raidBot.id, adder.id]);
       assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
-      assert.ok(elapsedMs < 100, `expected <100ms local detection & lockdown, got ${elapsedMs}ms`);
+      assert.ok(elapsedMs < 40, `expected <40ms local detection & lockdown, got ${elapsedMs}ms`);
     } finally {
       snapshotService.cancelScheduledLiveRefresh('100000000000000001');
       db.close();
@@ -3165,5 +3174,91 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
     } finally {
       db.close();
     }
+  });
+
+  it('persists historical and self integrations to SQLite without DMing owner, while DMing once for a fresh third-party install', async () => {
+    const db = new RaidDatabase(':memory:');
+    try {
+      const harness = createFakeGuildHarness({ guildId: '100000000000000091' });
+      const installer = addMockMember(harness, { id: 'u_inst_hist', username: 'admin_hist' });
+      const selfId = harness.client.user!.id;
+      const selfName = harness.client.user!.username;
+      const tenMinutesAgo = Date.now() - 10 * 60_000;
+
+      harness.setAuditLogHandler((q) => {
+        if (q.type !== AuditLogEvent.IntegrationCreate) return [];
+        return [
+          {
+            id: '910001',
+            target: { id: 'int_hist', applicationId: 'app_hist', name: 'Invite Tracker' },
+            executor: { id: installer.id, username: installer.user.username, bot: false, partial: false },
+            createdTimestamp: tenMinutesAgo,
+          },
+          {
+            id: '910002',
+            target: { id: 'int_self', applicationId: selfId, name: selfName },
+            executor: { id: installer.id, username: installer.user.username, bot: false, partial: false },
+            createdTimestamp: Date.now(),
+          },
+          {
+            id: '910003',
+            target: { id: 'int_fresh_1', applicationId: 'app_fresh', name: 'FreshRaidApp' },
+            executor: { id: installer.id, username: installer.user.username, bot: false, partial: false },
+            createdTimestamp: Date.now(),
+          },
+          {
+            id: '910004',
+            target: { id: 'int_fresh_2', applicationId: 'app_fresh_dup', name: 'FreshRaidApp' },
+            executor: { id: installer.id, username: installer.user.username, bot: false, partial: false },
+            createdTimestamp: Date.now(),
+          },
+        ];
+      });
+
+      const monitor = new BotMonitorModule(
+        db,
+        new AuditLogService(db),
+        new LockdownService(db, new SnapshotService(db), { dryRun: false }),
+      );
+
+      await monitor.handleGuildIntegrationsUpdate(harness.guild);
+
+      // All entries are persisted in SQLite for attribution
+      assert.equal(db.findGuildIntegrationInstaller(harness.guild.id, 'app_hist')?.installerId, installer.id);
+      assert.equal(db.findGuildIntegrationInstaller(harness.guild.id, selfId)?.installerId, installer.id);
+      assert.equal(db.findGuildIntegrationInstaller(harness.guild.id, 'app_fresh')?.installerId, installer.id);
+
+      // Only the single fresh, non-self, non-duplicate integration sends a DM
+      assert.equal(harness.dms.length, 1);
+      assert.match(getEmbedText(harness.dms[0]!), /FreshRaidApp/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('caps non-critical owner DMs at 4 per 60 seconds per guild while still allowing CRITICAL alerts', async () => {
+    const harness = createFakeGuildHarness({ guildId: '100000000000000092' });
+    const results = [];
+    for (let i = 1; i <= 7; i += 1) {
+      results.push(
+        await sendOwnerDmReport(harness.guild, {
+          title: `Routine Notice ${i}`,
+          severity: 'HIGH',
+          description: `Notice body ${i}`,
+        }),
+      );
+    }
+
+    assert.equal(results.filter((r) => r.delivered).length, 4);
+    assert.equal(results.filter((r) => r.suppressed).length, 3);
+    assert.equal(harness.dms.length, 4);
+
+    const crit = await sendOwnerDmReport(harness.guild, {
+      title: 'Lockdown Summary',
+      severity: 'CRITICAL',
+      description: 'Critical incident report must bypass non-critical burst cap.',
+    });
+    assert.equal(crit.delivered, true);
+    assert.equal(harness.dms.length, 5);
   });
 });

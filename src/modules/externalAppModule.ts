@@ -657,7 +657,7 @@ export class ExternalAppModule {
       title: `${this.dryRun ? '[DRY RUN] ' : ''}${installLabel} Raid [${incidentId}]`,
       severity: 'HIGH',
       description:
-        `${this.dryRun ? 'DRY RUN MODE — No actions were executed.\n' : ''}` +
+        `${this.dryRun ? 'Dry-run mode is enabled. No enforcement actions were executed.\n' : ''}` +
         `Detected ${installLabel.toLowerCase()} flood in **#${sanitizeDiscordText(channel.name, 80)}**.` +
         (meta.isBotMemberOfGuild
           ? '\nNote: This app is also a bot member of the server, so Module 2 rules apply as well.'

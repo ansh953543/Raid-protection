@@ -29,6 +29,14 @@ const SEVERITY_LABELS: Record<OwnerDmPayload['severity'], string> = {
 };
 
 const lastSentByDedupeKey = new Map<string, number>();
+const recentNonCriticalDmTimestamps = new Map<string, number[]>();
+const NON_CRITICAL_DM_WINDOW_MS = 60_000;
+const MAX_NON_CRITICAL_DMS_PER_WINDOW = 4;
+
+export function resetOwnerDmThrottleForTests(): void {
+  lastSentByDedupeKey.clear();
+  recentNonCriticalDmTimestamps.clear();
+}
 
 export interface OwnerDmDeliveryResult {
   delivered: boolean;
@@ -45,10 +53,10 @@ export async function sendOwnerDmReport(
   let ownerId = guild.ownerId;
   let ownerUsername = 'unknown';
 
+  const now = Date.now();
   if (payload.dedupeKey && payload.cooldownMs && payload.cooldownMs > 0) {
     const key = `${guild.id}:${payload.dedupeKey}`;
     const lastSent = lastSentByDedupeKey.get(key) ?? 0;
-    const now = Date.now();
     if (now - lastSent < payload.cooldownMs) {
       logger.debug(
         { guildId: guild.id, title: payload.title, dedupeKey: payload.dedupeKey },
@@ -63,6 +71,22 @@ export async function sendOwnerDmReport(
         lastSentByDedupeKey.delete(oldest);
       }
     }
+  }
+
+  // Hard anti-flood cap for non-critical notices (never blocks critical incident reports)
+  if (payload.severity !== 'CRITICAL') {
+    const history = (recentNonCriticalDmTimestamps.get(guild.id) ?? []).filter(
+      (ts) => now - ts < NON_CRITICAL_DM_WINDOW_MS,
+    );
+    if (history.length >= MAX_NON_CRITICAL_DMS_PER_WINDOW) {
+      logger.debug(
+        { guildId: guild.id, title: payload.title, recentCount: history.length },
+        'Suppressed non-critical owner DM due to per-guild burst cap',
+      );
+      return { delivered: false, suppressed: true, ownerId, ownerUsername };
+    }
+    history.push(now);
+    recentNonCriticalDmTimestamps.set(guild.id, history);
   }
 
   try {

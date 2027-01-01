@@ -200,7 +200,9 @@ export function registerDiscordEventHandlers(params: {
         nameChange && typeof nameChange.new === 'string'
           ? nameChange.new
           : guild.channels.cache.get(targetId)?.name ??
+            snapshotService.getLastKnownChannel(guild.id, targetId)?.name ??
             guild.roles.cache.get(targetId)?.name ??
+            snapshotService.getLastKnownRole(guild.id, targetId)?.name ??
             (actionType === 'guild_update' ? guild.name : targetId);
 
       const abusiveReason =

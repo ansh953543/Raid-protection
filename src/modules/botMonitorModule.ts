@@ -156,8 +156,10 @@ export class BotMonitorModule {
     });
 
     await sendOwnerDmReport(guild, {
-      title: `${!isVerified && !isTrusted ? 'ALERT: Unverified' : 'Notice:'} Bot Joined [${incidentId}]`,
+      title: `${!isVerified && !isTrusted ? 'Unverified Bot Joined' : 'Bot Joined'} [${incidentId}]`,
       severity: !isVerified && !isTrusted ? 'HIGH' : 'INFO',
+      dedupeKey: `bot_join:${botId}`,
+      cooldownMs: 5 * 60_000,
       description:
         `A bot account joined **${sanitizeDiscordText(guild.name, 80)}**.\n` +
         `${lookup.advisoryOnlyNotice}`,
@@ -249,30 +251,46 @@ export class BotMonitorModule {
         createdAt: new Date().toISOString(),
       });
 
+      const isRecentInstall =
+        typeof entry.createdTimestamp === 'number' &&
+        Date.now() - entry.createdTimestamp <= 2 * 60_000;
+      const ownBotName = guild.client.user?.username?.trim().toLowerCase() ?? '';
+      const isSelfIntegration =
+        (entry.appId && entry.appId === guild.client.user?.id) ||
+        (ownBotName.length > 0 && entry.integrationName.trim().toLowerCase() === ownBotName);
+
+      // Historical audit-log entries and self-installs are stored in SQLite for attribution
+      // but must NEVER flood the owner's DMs on reconnect or during a raid.
+      if (!isRecentInstall || isSelfIntegration) {
+        continue;
+      }
+
       await sendOwnerDmReport(guild, {
         title: `New Server App / Integration Installed [${incidentId}]`,
         severity: 'HIGH',
+        dedupeKey: `guild_app_install:${entry.integrationName.trim().toLowerCase()}:${entry.installerId ?? 'unknown'}`,
+        cooldownMs: 10 * 60_000,
         description:
-          `A new app or integration was installed in **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+          `A new integration was installed on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
           (isAlsoBotMember
-            ? 'This app is also a bot member — Module 2 monitoring rules apply as well.'
-            : 'Commands-only/server integration — Module 1 burst rules will monitor its commands.'),
+            ? 'This application is also present as a bot member and is monitored under Module 2 policies.'
+            : 'This commands-only or server integration is monitored under Module 1 burst limits.'),
         fields: [
           {
-            name: 'App / Integration',
+            name: 'Integration Details',
             value:
               `Name: ${sanitizeDiscordText(entry.integrationName, 80)}\n` +
               `Integration ID: ${entry.integrationId}\n` +
-              `App ID: ${entry.appId ?? 'unknown'}`,
+              `Application ID: ${entry.appId ?? 'Unavailable'}`,
             inline: false,
           },
           {
-            name: 'Installed By (Audit Log)',
+            name: 'Installed By',
             value: installerText,
             inline: true,
           },
           {
-            name: 'Audit Log ID',
+            name: 'Audit Log Reference',
             value: entry.auditLogId,
             inline: true,
           },
@@ -409,6 +427,7 @@ export class BotMonitorModule {
       );
 
       const earliestActionMs = this.db.getEarliestRecentActionTimestamp(guild.id, actorId, windowMs);
+      let deferredAdderDm: Promise<unknown> | null = null;
 
       await this.lockdownService.activateLockdown({
         guild,
@@ -417,17 +436,23 @@ export class BotMonitorModule {
         triggeredBy: { id: actorId, username: actorUsername },
         botToRemoveFirst: botMember,
         botIdToRemoveFirst: { id: actorId, username: actorUsername },
-        // Ban the raiding bot's adder immediately after the bot — before snapshot/channel locks finish!
-        onBotRemovedFirst: () =>
-          this.banBotAdder({
+        // Ban adder concurrently with bot ban; defer DM await so DM latency NEVER delays lockdown!
+        onBotRemovedFirst: async () => {
+          const result = await this.banBotAdder({
             guild,
             botId: actorId,
             botUsername: actorUsername,
             reason,
             monitored,
-          }),
+          });
+          deferredAdderDm = result.dmPromise;
+        },
         incidentWindowStartMs: earliestActionMs,
       });
+
+      if (deferredAdderDm !== null) {
+        await deferredAdderDm;
+      }
     } finally {
       this.activeTriggers.delete(triggerKey);
     }
@@ -500,6 +525,8 @@ export class BotMonitorModule {
     await sendOwnerDmReport(guild, {
       title: `${this.dryRun ? '[DRY RUN] ' : ''}Raiding Bot During Active Lockdown [${incidentId}]`,
       severity: 'CRITICAL',
+      dedupeKey: `active_lockdown_bot:${incidentId}:${botId}`,
+      cooldownMs: 5 * 60_000,
       description:
         `A raiding bot acted while lockdown **${incidentId}** was already active on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
         `${sanitizeDiscordText(reason, 400)}`,
@@ -520,7 +547,7 @@ export class BotMonitorModule {
     botUsername: string;
     reason: string;
     monitored: MonitoredBotRecord | null;
-  }): Promise<void> {
+  }): Promise<{ dmPromise: Promise<unknown> | null }> {
     const { guild, botId, botUsername, reason, monitored } = params;
 
     let adderId: string | null =
@@ -549,19 +576,19 @@ export class BotMonitorModule {
     }
 
     if (!adderId) {
-      return;
+      return { dmPromise: null };
     }
 
     const dedupeKey = `${guild.id}:${botId}:${adderId}`;
     const lastHandled = this.handledAdders.get(dedupeKey) ?? 0;
     const now = Date.now();
     if (now - lastHandled < ADDER_BAN_DEDUPE_MS) {
-      return;
+      return { dmPromise: null };
     }
     this.handledAdders.set(dedupeKey, now);
 
     if (adderId === guild.client.user?.id) {
-      return;
+      return { dmPromise: null };
     }
 
     const actionsTaken: string[] = [];
@@ -666,9 +693,11 @@ export class BotMonitorModule {
       }
     }
 
-    await sendOwnerDmReport(guild, {
+    const dmPromise = sendOwnerDmReport(guild, {
       title: `${this.dryRun ? '[DRY RUN] ' : ''}Raiding Bot Adder`,
       severity: 'CRITICAL',
+      dedupeKey: `raiding_bot_adder:${botId}:${adderId}`,
+      cooldownMs: 10 * 60_000,
       description:
         `Malicious bot **${formatUserIdentity(botId, botUsername)}** triggered automated defense on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
         `Identified inviter: **${formatUserIdentity(adderId, adderUsername)}**.`,
@@ -686,6 +715,7 @@ export class BotMonitorModule {
       ],
       failures,
     }).catch(() => undefined);
+    return { dmPromise };
   }
 
   public static isEscalatedDangerousRoleMutation(oldRole: Role, newRole: Role): string | null {

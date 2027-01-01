@@ -254,9 +254,9 @@ export async function applyTimeoutWithAdminFallback(params: {
       title: `[DRY RUN] Admin Timeout Fallback Plan [${incidentId}]`,
       severity: 'HIGH',
       description:
-        `DRY RUN MODE — No roles were removed and no timeout was applied.\n` +
-        `${identity} has **Administrator**, so Discord blocks direct timeout.\n` +
-        `Plan: record full role list in SQLite, strip removable roles, then apply ${timeoutMinutes}m timeout.`,
+        `Dry-run mode is enabled. No roles were removed and no timeout was applied.\n` +
+        `${identity} holds **Administrator**, which prevents Discord from applying a direct timeout.\n` +
+        `Planned action: record the complete role list, remove eligible roles, and apply a ${timeoutMinutes}-minute timeout.`,
       fields: [
         {
           name: `Roles It WOULD Remove (${removedNames.length})`,
@@ -390,12 +390,12 @@ export async function applyTimeoutWithAdminFallback(params: {
     title: `Admin Timeout Fallback Executed [${incidentId}]`,
     severity: timedOut ? 'HIGH' : 'CRITICAL',
     description:
-      `${identity} had **Administrator**, so Discord blocked a direct timeout.\n` +
-      `BRAF-RP recorded their full role list in SQLite (Snapshot #${snap.id}), stripped removable roles, and ` +
+      `${identity} held **Administrator**, which prevented a direct Discord timeout.\n` +
+      `BRAF-RP archived their role assignments (Snapshot #${snap.id}), removed eligible roles, and ` +
       (timedOut
         ? `applied a **${timeoutMinutes}-minute timeout**.`
-        : `**could not apply the timeout** (see failures below).`) +
-      `\nUse \`/raidprotection restore-member-roles\` to restore their roles if needed.`,
+        : `**could not apply the timeout** (review Platform Limits & Failures below).`) +
+      `\nUse \`/raidprotection restore-member-roles\` to restore their roles when appropriate.`,
     fields: [
       {
         name: `Roles Removed (${removedNames.length})`,
@@ -551,7 +551,7 @@ export async function restoreSavedMemberRoles(params: {
     title: `${dryRun ? '[DRY RUN] ' : ''}Member Role Restore [${snap.incidentId}]`,
     severity: failures.length > 0 ? 'HIGH' : 'INFO',
     description:
-      `${dryRun ? 'DRY RUN MODE — No roles were added.\n' : ''}` +
+      `${dryRun ? 'Dry-run mode is enabled. No roles were modified.\n' : ''}` +
       `Restoring roles for **${formatUserIdentity(userId, member.user.username)}** from Snapshot #${snap.id}.\n` +
       `${dryRun ? 'Would restore' : 'Restored'}: ${rolesToAdd.length} role(s) | Skipped: ${skippedRoles.length} role(s).`,
     fields: [
