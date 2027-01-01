@@ -32,11 +32,43 @@ export interface BotMonitorModuleOptions {
 // Prevents duplicate adder bans/DMs when a raiding bot triggers multiple events at once.
 const ADDER_BAN_DEDUPE_MS = 60_000;
 
+const FIRST_STRIKE_ACTIONS = new Set([
+  'channel_delete',
+  'role_delete',
+  'member_kick',
+  'member_ban',
+]);
+
+interface FastMonitoredBotEntry {
+  botId: string;
+  botUsername: string;
+  adderId: string;
+  adderUsername: string;
+  isVerified: boolean;
+  isTrusted: boolean;
+  expiresAtMs: number;
+}
+
+export interface FastBanDispatchResult {
+  dispatched: boolean;
+  dispatchUs: number;
+  reason: string;
+  botBanPromise: Promise<void> | null;
+  adderBanPromise: Promise<void> | null;
+  actionsTaken: string[];
+  failures: ActionFailure[];
+  monitored: MonitoredBotRecord | null;
+  adderId: string | null;
+  adderUsername: string | null;
+}
+
 export class BotMonitorModule {
   private readonly activeTriggers = new Set<string>();
   private readonly advisoryLookup: typeof runAdvisoryBotLookup;
   private readonly dryRun: boolean;
   private readonly handledAdders = new Map<string, number>();
+  private readonly fastMonitoredBots = new Map<string, FastMonitoredBotEntry>();
+  private readonly fastBotStrikeTimestamps = new Map<string, number[]>();
 
   constructor(
     private readonly db: RaidDatabase,
@@ -46,6 +78,340 @@ export class BotMonitorModule {
   ) {
     this.advisoryLookup = options.advisoryLookup ?? runAdvisoryBotLookup;
     this.dryRun = options.dryRun ?? env.DRY_RUN;
+  }
+
+  public registerFastMonitoredBot(entry: {
+    guildId: string;
+    botId: string;
+    botUsername: string;
+    adderId: string;
+    adderUsername: string;
+    isVerified: boolean;
+    isTrusted: boolean;
+    monitorHours?: number;
+  }): void {
+    const key = `${entry.guildId}:${entry.botId}`;
+    const existing = this.fastMonitoredBots.get(key);
+    const adderId = entry.adderId !== 'unknown' ? entry.adderId : (existing?.adderId ?? 'unknown');
+    const adderUsername =
+      entry.adderUsername !== 'unknown' ? entry.adderUsername : (existing?.adderUsername ?? 'unknown');
+    const ttlMs = (entry.monitorHours ?? 24) * 3600_000;
+    this.fastMonitoredBots.set(key, {
+      botId: entry.botId,
+      botUsername: entry.botUsername,
+      adderId,
+      adderUsername,
+      isVerified: entry.isVerified,
+      isTrusted: entry.isTrusted,
+      expiresAtMs: Date.now() + ttlMs,
+    });
+  }
+
+  /**
+   * Synchronous, zero-await microsecond hot path for real-time Gateway audit events.
+   * Fires PUT /bans for the raiding bot (and its cached adder) BEFORE any SQLite write,
+   * Pino log, or snapshot freeze runs.
+   */
+  public tryInstantBanFromGateway(params: {
+    guild: Guild;
+    actorId: string;
+    actorUsername: string;
+    actionType:
+      | 'channel_create'
+      | 'channel_delete'
+      | 'channel_update'
+      | 'role_create'
+      | 'role_delete'
+      | 'role_update'
+      | 'guild_update'
+      | 'member_kick'
+      | 'member_ban';
+    abusiveReason?: string | null;
+  }): FastBanDispatchResult | null {
+    const startNs = process.hrtime.bigint();
+    const { guild, actorId, actorUsername, actionType, abusiveReason } = params;
+    if (this.dryRun || actorId === guild.client.user?.id || actorId === guild.ownerId) {
+      return null;
+    }
+
+    const triggerKey = `${guild.id}:${actorId}`;
+    if (this.activeTriggers.has(triggerKey)) {
+      return null;
+    }
+
+    const nowMs = Date.now();
+    const fastEntry = this.fastMonitoredBots.get(triggerKey);
+    const isActiveUnverified =
+      Boolean(fastEntry) &&
+      fastEntry!.expiresAtMs > nowMs &&
+      !fastEntry!.isVerified &&
+      !fastEntry!.isTrusted;
+
+    // Record strike timestamp in RAM (zero SQLite query!)
+    const windowMs = 60_000;
+    const strikes = (this.fastBotStrikeTimestamps.get(triggerKey) ?? []).filter(
+      (ts) => nowMs - ts <= windowMs,
+    );
+    strikes.push(nowMs);
+    this.fastBotStrikeTimestamps.set(triggerKey, strikes);
+
+    const isImmediateUnverifiedDelete =
+      isActiveUnverified && FIRST_STRIKE_ACTIONS.has(actionType);
+    const isAbusiveImmediate = Boolean(abusiveReason);
+    const exceededFastThreshold = strikes.length >= 2;
+
+    if (!isAbusiveImmediate && !isImmediateUnverifiedDelete && !exceededFastThreshold) {
+      return null;
+    }
+
+    const reason = abusiveReason
+      ? `Malicious bot activity (${abusiveReason}) by ${formatUserIdentity(actorId, actorUsername)}`
+      : isImmediateUnverifiedDelete
+        ? `Zero-tolerance unverified bot ${actionType} (strike 1) by ${formatUserIdentity(actorId, actorUsername)}`
+        : `Bot destructive threshold exceeded (${strikes.length}/2 in 60s) by ${formatUserIdentity(actorId, actorUsername)}`;
+
+    this.activeTriggers.add(triggerKey);
+    const actionsTaken: string[] = [];
+    const failures: ActionFailure[] = [];
+
+    const botMe = guild.members.me ?? null;
+    const botMember = guild.members.cache.get(actorId) ?? null;
+
+    // Fire bot ban SYNCHRONOUSLY with ZERO awaits!
+    let botBanPromise: Promise<void> | null = null;
+    const canBanDirectly =
+      !botMe || botMe.permissions.has(PermissionFlagsBits.BanMembers);
+
+    if (botMember && (!botMe || checkMemberActionability(guild, botMe, botMember, 'ban').allowed)) {
+      botBanPromise = runWithRetry(
+        () => botMember.ban({ reason: `BRAF-RP Instant Ban: ${reason}` }),
+        { context: 'instant_ban_malicious_bot', maxAttempts: 2, baseDelayMs: 60 },
+      )
+        .then(() => {
+          actionsTaken.push(`Banned malicious bot ${formatUserIdentity(actorId, actorUsername)}`);
+        })
+        .catch((error) => {
+          failures.push(
+            toFailure(
+              'bot',
+              actorId,
+              actorUsername,
+              'ban_malicious_bot',
+              error instanceof Error ? error.message : String(error),
+            ),
+          );
+        });
+    } else if (canBanDirectly && typeof guild.members.ban === 'function') {
+      botBanPromise = runWithRetry(
+        () =>
+          guild.members.ban(actorId, {
+            reason: `BRAF-RP Instant Ban: ${reason}`,
+          }),
+        { context: 'instant_ban_malicious_bot_by_id', maxAttempts: 2, baseDelayMs: 60 },
+      )
+        .then(() => {
+          actionsTaken.push(`Banned malicious bot ${formatUserIdentity(actorId, actorUsername)}`);
+        })
+        .catch((error) => {
+          failures.push(
+            toFailure(
+              'bot',
+              actorId,
+              actorUsername,
+              'ban_malicious_bot',
+              error instanceof Error ? error.message : String(error),
+            ),
+          );
+        });
+    }
+
+    // Simultaneously fire adder ban when cached in RAM and not owner/self/trusted!
+    let adderBanPromise: Promise<void> | null = null;
+    const adderId =
+      fastEntry && fastEntry.adderId !== 'unknown' ? fastEntry.adderId : null;
+    const adderUsername =
+      fastEntry && fastEntry.adderUsername !== 'unknown' ? fastEntry.adderUsername : 'unknown';
+
+    if (
+      adderId &&
+      adderId !== guild.ownerId &&
+      adderId !== guild.client.user?.id &&
+      !this.db.isTrustedEntity(guild.id, adderId, 'user')
+    ) {
+      const adderDedupeKey = `${guild.id}:${actorId}:${adderId}`;
+      const lastHandled = this.handledAdders.get(adderDedupeKey) ?? 0;
+      if (nowMs - lastHandled >= ADDER_BAN_DEDUPE_MS) {
+        this.handledAdders.set(adderDedupeKey, nowMs);
+        const adderMember = guild.members.cache.get(adderId) ?? null;
+        if (
+          adderMember &&
+          (!botMe || checkMemberActionability(guild, botMe, adderMember, 'ban').allowed)
+        ) {
+          adderBanPromise = runWithRetry(
+            () =>
+              adderMember.ban({
+                reason: `BRAF-RP: Added raiding bot ${formatUserIdentity(actorId, actorUsername)} — ${reason}`,
+              }),
+            { context: 'instant_ban_bot_adder', maxAttempts: 2, baseDelayMs: 60 },
+          )
+            .then(() => {
+              actionsTaken.push(`Banned raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`);
+            })
+            .catch((error) => {
+              failures.push(
+                toFailure(
+                  'user',
+                  adderId,
+                  adderUsername,
+                  'ban_bot_adder',
+                  error instanceof Error ? error.message : String(error),
+                ),
+              );
+            });
+        } else if (canBanDirectly && typeof guild.members.ban === 'function') {
+          adderBanPromise = runWithRetry(
+            () =>
+              guild.members.ban(adderId, {
+                reason: `BRAF-RP: Added raiding bot ${formatUserIdentity(actorId, actorUsername)} — ${reason}`,
+              }),
+            { context: 'instant_ban_bot_adder_by_id', maxAttempts: 2, baseDelayMs: 60 },
+          )
+            .then(() => {
+              actionsTaken.push(`Banned raiding bot adder ${formatUserIdentity(adderId, adderUsername)}`);
+            })
+            .catch((error) => {
+              failures.push(
+                toFailure(
+                  'user',
+                  adderId,
+                  adderUsername,
+                  'ban_bot_adder',
+                  error instanceof Error ? error.message : String(error),
+                ),
+              );
+            });
+        }
+      }
+    }
+
+    const dispatchUs = Number(process.hrtime.bigint() - startNs) / 1000;
+    const monitored: MonitoredBotRecord | null = fastEntry
+      ? {
+          guildId: guild.id,
+          botId: fastEntry.botId,
+          botUsername: fastEntry.botUsername,
+          adderId: fastEntry.adderId,
+          adderUsername: fastEntry.adderUsername,
+          isVerified: fastEntry.isVerified,
+          isTrusted: fastEntry.isTrusted,
+          monitorUntil: new Date(fastEntry.expiresAtMs).toISOString(),
+          createdAt: new Date(nowMs).toISOString(),
+        }
+      : null;
+
+    return {
+      dispatched: botBanPromise !== null || adderBanPromise !== null,
+      dispatchUs,
+      reason,
+      botBanPromise,
+      adderBanPromise,
+      actionsTaken,
+      failures,
+      monitored,
+      adderId,
+      adderUsername: adderId ? adderUsername : null,
+    };
+  }
+
+  public async finalizeFastBanDispatch(
+    guild: Guild,
+    actorId: string,
+    actorUsername: string,
+    dispatch: FastBanDispatchResult,
+    windowMs = 60_000,
+  ): Promise<void> {
+    const triggerKey = `${guild.id}:${actorId}`;
+    try {
+      logger.error(
+        {
+          guildId: guild.id,
+          bot: formatUserIdentity(actorId, actorUsername),
+          dispatchUs: Number(dispatch.dispatchUs.toFixed(1)),
+          reason: dispatch.reason,
+        },
+        'Instant zero-await ban dispatched from Gateway audit event',
+      );
+
+      if (this.lockdownService.isLockedOrTransitioning(guild.id)) {
+        await Promise.all([
+          dispatch.botBanPromise ?? Promise.resolve(),
+          dispatch.adderBanPromise ?? Promise.resolve(),
+        ]);
+        const existingLockdown = this.db.getLockdownState(guild.id);
+        await sendOwnerDmReport(guild, {
+          title: `Raiding Bot During Active Lockdown [${existingLockdown?.incidentId ?? 'active-lockdown'}]`,
+          severity: 'CRITICAL',
+          dedupeKey: `active_lockdown_bot:${existingLockdown?.incidentId ?? 'active'}:${actorId}`,
+          cooldownMs: 5 * 60_000,
+          description:
+            `A raiding bot acted during an active lockdown on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+            `Local dispatch latency: **${dispatch.dispatchUs.toFixed(0)}µs** (${(dispatch.dispatchUs / 1000).toFixed(3)}ms).\n` +
+            `${sanitizeDiscordText(dispatch.reason, 400)}`,
+          fields: [
+            {
+              name: 'Enforcement Action',
+              value: dispatch.actionsTaken.join('\n') || 'Review Platform Limits & Failures below.',
+              inline: false,
+            },
+          ],
+          failures: dispatch.failures,
+        }).catch(() => undefined);
+        return;
+      }
+
+      const earliestActionMs = this.db.getEarliestRecentActionTimestamp(guild.id, actorId, windowMs);
+      await this.lockdownService.activateLockdown({
+        guild,
+        reason: dispatch.reason,
+        incidentType: 'MALICIOUS_BOT',
+        triggeredBy: { id: actorId, username: actorUsername },
+        botIdToRemoveFirst: { id: actorId, username: actorUsername },
+        preDispatchedBotBan: dispatch.botBanPromise,
+        preDispatchedAdderBan: dispatch.adderBanPromise,
+        preDispatchedActions: dispatch.actionsTaken,
+        preDispatchedFailures: dispatch.failures,
+        dispatchUs: dispatch.dispatchUs,
+        incidentWindowStartMs: earliestActionMs,
+      });
+
+      if (dispatch.adderId) {
+        await sendOwnerDmReport(guild, {
+          title: 'Raiding Bot Adder',
+          severity: 'CRITICAL',
+          dedupeKey: `raiding_bot_adder:${actorId}:${dispatch.adderId}`,
+          cooldownMs: 10 * 60_000,
+          description:
+            `Malicious bot **${formatUserIdentity(actorId, actorUsername)}** triggered automated defense on **${sanitizeDiscordText(guild.name, 80)}**.\n` +
+            `Identified inviter: **${formatUserIdentity(dispatch.adderId, dispatch.adderUsername ?? 'unknown')}**.\n` +
+            `Local dispatch latency: **${dispatch.dispatchUs.toFixed(0)}µs** (${(dispatch.dispatchUs / 1000).toFixed(3)}ms).`,
+          fields: [
+            {
+              name: 'Enforcement Action',
+              value: dispatch.actionsTaken.join('\n') || 'Action failed; review Platform Limits & Failures below.',
+              inline: false,
+            },
+            {
+              name: 'Trigger Reason',
+              value: sanitizeDiscordText(dispatch.reason, 400),
+              inline: false,
+            },
+          ],
+          failures: dispatch.failures,
+        }).catch(() => undefined);
+      }
+    } finally {
+      this.activeTriggers.delete(triggerKey);
+    }
   }
 
   public async handleBotJoin(member: GuildMember): Promise<void> {
@@ -69,9 +435,19 @@ export class BotMonitorModule {
       Date.now() + config.unverifiedBotMonitorHours * 3600_000,
     ).toISOString();
 
-    // IMMEDIATELY record unverified/untrusted bots BEFORE audit log or web lookup
-    // so a raid bot that starts nuking within 1 second of joining is already monitored.
+    // IMMEDIATELY record unverified/untrusted bots in RAM + SQLite BEFORE audit log or web lookup
+    // so a raid bot that starts nuking within milliseconds of joining is stopped on strike 1.
     if (!isVerified && !isTrusted) {
+      this.registerFastMonitoredBot({
+        guildId: guild.id,
+        botId,
+        botUsername,
+        adderId: 'unknown',
+        adderUsername: 'unknown',
+        isVerified,
+        isTrusted,
+        monitorHours: config.unverifiedBotMonitorHours,
+      });
       this.db.upsertMonitoredBot({
         guildId: guild.id,
         botId,
@@ -97,6 +473,16 @@ export class BotMonitorModule {
     const adderUsername = adder?.executorUsername ?? 'unknown';
 
     if (!isVerified && !isTrusted && adder) {
+      this.registerFastMonitoredBot({
+        guildId: guild.id,
+        botId,
+        botUsername,
+        adderId,
+        adderUsername,
+        isVerified,
+        isTrusted,
+        monitorHours: config.unverifiedBotMonitorHours,
+      });
       this.db.upsertMonitoredBot({
         guildId: guild.id,
         botId,
@@ -129,11 +515,22 @@ export class BotMonitorModule {
       `Risk keywords near bot name/ID: ${lookup.signals.riskKeywordsNearTarget.length > 0 ? lookup.signals.riskKeywordsNearTarget.join(', ') : 'none'}\n` +
       `Result pages fetched: ${lookup.signals.pagesFetched} (blocked/failed: ${lookup.signals.pagesBlockedOrFailed})`;
 
+    const highRiskPerms: string[] = [];
+    if (!isVerified && !isTrusted) {
+      if (member.permissions?.has(PermissionFlagsBits.Administrator)) highRiskPerms.push('Administrator');
+      if (member.permissions?.has(PermissionFlagsBits.ManageChannels)) highRiskPerms.push('ManageChannels');
+      if (member.permissions?.has(PermissionFlagsBits.ManageRoles)) highRiskPerms.push('ManageRoles');
+      if (member.permissions?.has(PermissionFlagsBits.BanMembers)) highRiskPerms.push('BanMembers');
+    }
+
     const monitoringPolicy = isVerified
-      ? 'Verified by Discord. Routine monitoring is relaxed, but bot remains STRICTLY subject to destructive-action limits.'
+      ? 'Verified by Discord. Routine monitoring is relaxed, but bot remains subject to destructive-action limits.'
       : isTrusted
-        ? 'On owner trusted-bots list. Routine monitoring is reduced, but bot remains STRICTLY subject to destructive-action limits.'
-        : `UNVERIFIED & UNTRUSTED: High-alert monitoring active for ${config.unverifiedBotMonitorHours}h on BOTH the bot and adder (${formatUserIdentity(adderId, adderUsername)}). Adder is NOT auto-banned/stripped.`;
+        ? 'On owner trusted-bots list. Routine monitoring is reduced, but bot remains subject to destructive-action limits.'
+        : `Unverified & Untrusted: Immediate zero-tolerance monitoring active for ${config.unverifiedBotMonitorHours}h. First channel/role delete, kick, or ban triggers an instant ban on both the bot and adder (${formatUserIdentity(adderId, adderUsername)}).` +
+          (highRiskPerms.length > 0
+            ? `\nRisk advisory: Granted ${highRiskPerms.join(', ')}. Because Discord network round-trips allow parallel deletes already in flight to complete before any bot's ban arrives, restrict destructive permissions for untrusted bots.`
+            : '');
 
     this.db.saveIncident({
       id: incidentId,

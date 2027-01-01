@@ -144,6 +144,16 @@ export function registerDiscordEventHandlers(params: {
           Date.now() + config.unverifiedBotMonitorHours * 3600_000,
         ).toISOString();
         if (!isTrusted) {
+          botMonitorModule.registerFastMonitoredBot({
+            guildId: guild.id,
+            botId: targetId,
+            botUsername,
+            adderId: actor.executorId,
+            adderUsername: actor.executorUsername,
+            isVerified: false,
+            isTrusted: false,
+            monitorHours: config.unverifiedBotMonitorHours,
+          });
           db.upsertMonitoredBot({
             guildId: guild.id,
             botId: targetId,
@@ -215,6 +225,18 @@ export function registerDiscordEventHandlers(params: {
           ? `Abusive ${actionType.replace('_', ' ')} detected: "${sanitizeDiscordText(changedName, 60)}"`
           : null;
 
+      // MICROSECOND ZERO-AWAIT FAST PATH: For bots, evaluate RAM cache and push PUT /bans
+      // onto the TCP socket BEFORE any SQLite write, Pino log, or snapshot work runs!
+      const fastBan = actor.executorIsBot
+        ? botMonitorModule.tryInstantBanFromGateway({
+            guild,
+            actorId: actor.executorId,
+            actorUsername: actor.executorUsername,
+            actionType,
+            abusiveReason,
+          })
+        : null;
+
       auditLogService.markEntryProcessed(guild.id, entry.id);
       db.recordActionEvent({
         guildId: guild.id,
@@ -227,7 +249,14 @@ export function registerDiscordEventHandlers(params: {
         auditLogId: entry.id,
       });
 
-      if (actor.executorIsBot) {
+      if (fastBan) {
+        await botMonitorModule.finalizeFastBanDispatch(
+          guild,
+          actor.executorId,
+          actor.executorUsername,
+          fastBan,
+        );
+      } else if (actor.executorIsBot) {
         await botMonitorModule.recordAndEvaluateBotOrAdderAction({
           guild,
           actorId: actor.executorId,

@@ -87,6 +87,11 @@ export class LockdownService {
     botIdToRemoveFirst?: { id: string; username: string } | null;
     onBotRemovedFirst?: () => Promise<void>;
     incidentWindowStartMs?: number | null;
+    preDispatchedBotBan?: Promise<void> | null;
+    preDispatchedAdderBan?: Promise<void> | null;
+    preDispatchedActions?: string[];
+    preDispatchedFailures?: ActionFailure[];
+    dispatchUs?: number;
   }): Promise<LockdownActivationResult> {
     const { guild, reason, triggeredBy } = params;
     const incidentType = params.incidentType ?? 'MANUAL_LOCKDOWN';
@@ -148,8 +153,8 @@ export class LockdownService {
 
     this.activeGuildLocks.add(guild.id);
     const incidentId = params.incidentId ?? `LD-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const failures: ActionFailure[] = [];
-    const actionsTaken: string[] = [];
+    const failures: ActionFailure[] = [...(params.preDispatchedFailures ?? [])];
+    const actionsTaken: string[] = [...(params.preDispatchedActions ?? [])];
 
     try {
       // Stop any debounced live snapshot refresh so it cannot race Opcode 8 member fetch during lockdown
@@ -162,13 +167,15 @@ export class LockdownService {
           context: 'lockdown_fetch_me',
         }));
 
-      // Step 1: Fire malicious bot ban (and concurrent adder ban when provided) with zero DM/fetch delay!
-      let botBanTask: Promise<void> = Promise.resolve();
+      // Step 1: Fire malicious bot ban (or adopt already-in-flight zero-await ban promise!)
+      let botBanTask: Promise<void> = params.preDispatchedBotBan ?? Promise.resolve();
       const botTarget =
         params.botToRemoveFirst ??
         (params.botIdToRemoveFirst ? guild.members.cache.get(params.botIdToRemoveFirst.id) ?? null : null);
 
-      if (botTarget) {
+      if (params.preDispatchedBotBan) {
+        // Already dispatched synchronously in microseconds before SQLite writes / snapshot freeze.
+      } else if (botTarget) {
         const banCheck = checkMemberActionability(guild, botMember, botTarget, 'ban');
         if (banCheck.allowed) {
           if (this.dryRun) {
@@ -258,21 +265,24 @@ export class LockdownService {
         }
       }
 
-      // Launch adder ban concurrently with bot ban so both REST PUT /bans fire in the same tick!
-      const followUpTask = params.onBotRemovedFirst
-        ? params.onBotRemovedFirst().catch((error) => {
-            logger.error(
-              {
-                guildId: guild.id,
-                incidentId,
-                err: error instanceof Error ? error.message : String(error),
-              },
-              'onBotRemovedFirst hook failed during lockdown activation',
-            );
-          })
-        : Promise.resolve();
+      // Launch adder ban concurrently with bot ban — do NOT wait for HTTP ban responses
+      // before freezing snapshot and locking channels!
+      const followUpTask = params.preDispatchedAdderBan
+        ? params.preDispatchedAdderBan
+        : params.onBotRemovedFirst
+          ? params.onBotRemovedFirst().catch((error) => {
+              logger.error(
+                {
+                  guildId: guild.id,
+                  incidentId,
+                  err: error instanceof Error ? error.message : String(error),
+                },
+                'onBotRemovedFirst hook failed during lockdown activation',
+              );
+            })
+          : Promise.resolve();
 
-      await Promise.all([botBanTask, followUpTask]);
+      const pendingBansTask = Promise.all([botBanTask, followUpTask]);
 
       // Step 2: Dispatch owner DM non-blocking so DM delivery latency never delays channel lockdown!
       void sendOwnerDmReport(guild, {
@@ -494,8 +504,9 @@ export class LockdownService {
         members: memberRecords,
       });
 
-      // Step 4 & 5: Execute channel locks, then role stripping (crash-resumable!)
+      // Step 4 & 5: Execute channel locks & role stripping concurrently with in-flight bans!
       const execResult = await this.executeLockdownPhases(guild, incidentId);
+      await pendingBansTask;
       failures.push(...execResult.failures);
 
       actionsTaken.push(

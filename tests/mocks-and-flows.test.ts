@@ -3261,4 +3261,122 @@ describe('BRAF-RP Mock Flows: Module 3 Member Raid Lockdown, Role Stripping & Au
     assert.equal(crit.delivered, true);
     assert.equal(harness.dms.length, 5);
   });
+
+  it('bans unverified bot and adder on strike 1 of channel_delete in sub-millisecond local dispatch with zero REST audit calls', async () => {
+    const db = new RaidDatabase(':memory:');
+    const snapshotService = new SnapshotService(db);
+    try {
+      const harness = createFakeGuildHarness({ guildId: '100000000000000093' });
+      const adder = addMockMember(harness, { id: 'u_zero_tol_adder', username: 'zero_tol_adder' });
+      const raidBot = addMockMember(harness, { id: 'bot_zero_tol', username: 'zero_tol_bot', bot: true });
+      let restAuditCalls = 0;
+      harness.setAuditLogHandler(() => {
+        restAuditCalls += 1;
+        return [];
+      });
+
+      const client = Object.assign(new EventEmitter(), { user: harness.client.user, users: { cache: new Map() } });
+      (harness.guild as unknown as { client: unknown }).client = client;
+
+      registerDiscordEventHandlers({
+        client: client as unknown as Client,
+        db,
+        snapshotService,
+        auditLogService: new AuditLogService(db),
+        lockdownService: new LockdownService(db, snapshotService, { dryRun: false }),
+      });
+
+      const emit = async (event: string, ...args: unknown[]) => {
+        await Promise.all(client.listeners(event).map((l) => l(...args)));
+      };
+
+      // Step 1: BotAdd populates RAM hot-path cache immediately
+      await emit(
+        Events.GuildAuditLogEntryCreate,
+        {
+          id: '930001',
+          action: AuditLogEvent.BotAdd,
+          target: { id: raidBot.id },
+          targetId: raidBot.id,
+          executor: { id: adder.id, username: adder.user.username, bot: false, partial: false },
+          changes: [],
+          createdTimestamp: Date.now(),
+        },
+        harness.guild,
+      );
+
+      // Step 2: VERY FIRST channel_delete (strike 1 — no strike 2 wait!)
+      const startNs = process.hrtime.bigint();
+      await emit(
+        Events.GuildAuditLogEntryCreate,
+        {
+          id: '930002',
+          action: AuditLogEvent.ChannelDelete,
+          target: { id: 'ch_victim_1' },
+          targetId: 'ch_victim_1',
+          executor: { id: raidBot.id, username: raidBot.user.username, bot: true, partial: false },
+          changes: [],
+          createdTimestamp: Date.now(),
+        },
+        harness.guild,
+      );
+      const totalMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+
+      assert.equal(restAuditCalls, 0);
+      assert.deepEqual(harness.bans.map((b) => b.userId), [raidBot.id, adder.id]);
+      assert.equal(db.getLockdownState(harness.guild.id)?.phase, 'LOCKED');
+      assert.ok(totalMs < 40, `expected <40ms total strike-1 lockdown, got ${totalMs.toFixed(2)}ms`);
+    } finally {
+      snapshotService.cancelScheduledLiveRefresh('100000000000000093');
+      db.close();
+    }
+  });
+
+  it('starts locking channels immediately without waiting for a slow ban HTTP response', async () => {
+    const db = new RaidDatabase(':memory:');
+    const snapshotService = new SnapshotService(db);
+    try {
+      const harness = createFakeGuildHarness({ guildId: '100000000000000094' });
+      const ch = makeChannel('ch_par_lock', 'general', [], harness.events);
+      harness.channels.set(ch.id, ch);
+      const bot = addMockMember(harness, { id: 'bot_slow_ban', username: 'slow_ban_bot', bot: true });
+
+      const order: string[] = [];
+      let releaseBan!: () => void;
+      const delayedBan = new Promise<void>((resolve) => {
+        releaseBan = resolve;
+      });
+      bot.ban = async () => {
+        order.push('ban_started');
+        await delayedBan;
+        order.push('ban_finished');
+        harness.bans.push({ userId: bot.id, reason: 'delayed test' });
+        return bot;
+      };
+
+      const origSet = ch.permissionOverwrites.set.bind(ch.permissionOverwrites);
+      ch.permissionOverwrites.set = async (overwrites) => {
+        order.push('channel_locked');
+        const res = await origSet(overwrites);
+        // Release the slow ban AFTER channel lock has already executed!
+        releaseBan();
+        return res;
+      };
+
+      const lockdown = new LockdownService(db, snapshotService, { dryRun: false });
+      const res = await lockdown.activateLockdown({
+        guild: harness.guild,
+        reason: 'Parallel ban + lock test',
+        triggeredBy: { id: bot.id, username: bot.user.username },
+        preDispatchedBotBan: bot.ban().then(() => undefined),
+      });
+
+      assert.equal(res.channelsLocked, 1);
+      assert.equal(order[0], 'ban_started');
+      assert.equal(order[1], 'channel_locked', 'channel must lock BEFORE slow ban HTTP response finishes');
+      assert.equal(order[2], 'ban_finished');
+    } finally {
+      db.close();
+    }
+  });
 });
